@@ -3,6 +3,7 @@ import { getSession, json } from "../_lib/auth.js";
 export async function onRequest(context) {
   const path = new URL(context.request.url).pathname;
   if (
+    path === "/api/app-ver" || path.endsWith("/app-ver") ||
     path === "/api/auth/login" || path.endsWith("/auth/login") ||
     path === "/api/auth/logout" || path.endsWith("/auth/logout") ||
     path === "/api/excel" || path.endsWith("/api/excel") ||

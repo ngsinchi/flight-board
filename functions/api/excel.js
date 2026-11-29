@@ -1,4 +1,39 @@
 import { buildTimesCsv, feedYmd } from "../_lib/flight-times.js";
+import { attachActionTimes } from "../_lib/action-times.js";
+
+async function loadActionJobs(db) {
+  if (!db) return [];
+  try {
+    const since = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+    const res = await db.prepare(
+      `SELECT action, body, flights, status, created_at, updated_at
+       FROM escort_done_jobs
+       WHERE status IN ('sent', 'error') AND (created_at >= ? OR updated_at >= ?)
+       LIMIT 2000`
+    ).bind(since, since).all();
+    return res.results || [];
+  } catch {
+    return [];
+  }
+}
+
+async function loadLdPlanStands(db, ymd) {
+  if (!db || !ymd) return [];
+  try {
+    const res = await db.prepare(
+      "SELECT flight, dir, st FROM ld_plans WHERE ymd = ? AND st IS NOT NULL AND TRIM(st) != ''"
+    ).bind(ymd).all();
+    return res.results || [];
+  } catch {
+    return [];
+  }
+}
+
+async function withActionTimes(csv, db, ymd) {
+  const jobs = await loadActionJobs(db);
+  const plans = await loadLdPlanStands(db, ymd);
+  return attachActionTimes(csv || "", jobs, ymd, plans);
+}
 
 function unauthorized() {
   return new Response("Unauthorized\n", {
@@ -44,7 +79,7 @@ async function saveFeed(db, ymd, csv) {
 }
 
 async function refresh(db, ymd, prevCsv) {
-  const csv = await buildTimesCsv(prevCsv || "");
+  const csv = await buildTimesCsv(prevCsv || "", db);
   await saveFeed(db, ymd, csv);
   return csv;
 }
@@ -69,14 +104,16 @@ export async function onRequest(context) {
     if (stale && context.waitUntil && db) {
       context.waitUntil(refresh(db, ymd, existing.csv).catch(() => {}));
     }
-    return csvResponse(existing.csv, { "X-Excel-Cache": stale ? "stale" : "fresh" });
+    const csv = await withActionTimes(existing.csv, db, ymd);
+    return csvResponse(csv, { "X-Excel-Cache": stale ? "stale" : "fresh" });
   }
 
   if (!db) {
-    const csv = await buildTimesCsv("");
+    const csv = await withActionTimes(await buildTimesCsv("", db), db, ymd);
     return csvResponse(csv, { "X-Excel-Cache": "miss" });
   }
 
-  const csv = await refresh(db, ymd, (existing && existing.csv) || "");
+  const built = await refresh(db, ymd, (existing && existing.csv) || "");
+  const csv = await withActionTimes(built, db, ymd);
   return csvResponse(csv, { "X-Excel-Cache": "built" });
 }

@@ -1,0 +1,11 @@
+node_modules
+.wrangler
+.cache
+staff-ids.json
+scripts
+*.md
+.git
+tests
+
+wrangler.jsonc
+myorder-sweep-worker

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- board-rev 97 -->
+<!-- board-rev 98 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#386d75">
@@ -40,6 +40,7 @@
   }
   header {
     position: sticky; top: 0; z-index: 20;
+    overflow-anchor: none;
     background: var(--card);
     border-bottom: 1px solid var(--line);
     padding: 12px 16px 10px;
@@ -305,6 +306,7 @@
   #done-toast.show { display: block; }
   #done-toast.err { background: #8a2a2a; }
   td.flight { font-weight: 600; font-variant-numeric: tabular-nums; }
+  td.flight .sched-day, td.flight .early-tag { font-weight: 500; font-size: 0.85em; }
   td.time, th.time { font-variant-numeric: tabular-nums; }
   tr.cargo td { background: var(--cargo); }
   .pill { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; background: var(--chip); }
@@ -377,7 +379,6 @@
 
   html, body { overscroll-behavior-y: none; touch-action: pan-y; }
 </style>
-<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 </head>
 <body>
 
@@ -450,7 +451,6 @@
       <div class="seg" id="f-dir"></div>
       <div class="seg" id="f-kind"></div>
       <button type="button" id="btn-refresh">刷新</button>
-      <button type="button" id="btn-export-esu" style="background:var(--head);color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit;cursor:pointer;white-space:nowrap;flex:0 0 auto;">匯出今日 ESU Excel</button>
     </div>
     <div class="filter-row al-search">
       <div class="seg" id="f-al"></div>
@@ -510,7 +510,7 @@
 </footer>
 <script>
 const AIRLINES = ["CX","LH","LD","LX","3S","NH","C6","MS","6E","CK","MU"];
-const APP_VER = "2026-11-19-merge-protect";
+const APP_VER = "2026-11-28-board-path";
 let ROWS = [];
 const state = { date: "today", dir: "arr", al: "all", kind: "pax", q: "", onlyPicked: false, myOrderOn: false };
 const FILTER_STORE = "hkg_fb_filters";
@@ -526,15 +526,34 @@ function loadFilters() {
     const o = JSON.parse(localStorage.getItem(FILTER_STORE) || "null");
     if (!o || typeof o !== "object") return;
     if (o.date === "today" || o.date === "tomorrow" || o.date === hkYmd(0) || o.date === hkYmd(1)) state.date = (o.date === hkYmd(0) ? "today" : o.date === hkYmd(1) ? "tomorrow" : o.date);
-    if (o.dir === "arr" || o.dir === "dep") state.dir = o.dir;
+    if (o.dir === "arr" || o.dir === "dep" || o.dir === "all") state.dir = o.dir;
     if (Array.isArray(o.al)) {
       const als = o.al.filter(a => AIRLINES.indexOf(a) >= 0);
       state.al = (!als.length || als.length === AIRLINES.length) ? "all" : als;
     } else if (o.al === "all" || AIRLINES.indexOf(o.al) >= 0) state.al = o.al;
-    if (o.kind === "pax" || o.kind === "cargo") state.kind = o.kind;
+    if (o.kind === "pax" || o.kind === "cargo" || o.kind === "all") state.kind = o.kind;
   } catch (e) {}
 }
 loadFilters();
+function setMyOrderView(on) {
+  // 開 MyOrder 先去今日、出入口同客貨都顯示；掣可以再分開揀，唔好鎖死或兩個出入口一齊亮。
+  if (on) {
+    const entering = !state.myOrderOn;
+    state.myOrderOn = true;
+    if (entering) {
+      state.date = "today";
+      state.dir = "all";
+      state.kind = "all";
+      state.al = "all";
+      saveFilters();
+    }
+  } else {
+    state.myOrderOn = false;
+    if (state.dir === "all") state.dir = "arr";
+    if (state.kind === "all") state.kind = "pax";
+    saveFilters();
+  }
+}
 const PICK_STORE = "hkg-flight-board-picks";
 let selected = new Set();
 try {
@@ -550,6 +569,7 @@ let myOrder = new Set();
 let myOrderTimes = new Map();
 let myOrderInfo = new Map();
 let myOrderMisc = new Map();
+let myOrderOrderedAt = new Map();
 function orderYmd(date) {
   if (date === "today") return hkYmd(0);
   if (date === "tomorrow") return hkYmd(1);
@@ -562,6 +582,12 @@ function normOrderDir(dir) {
   if (raw === "D" || low === "dep") return "D";
   return "";
 }
+function rowListDir(r) {
+  const d = normOrderDir(r && r.dir);
+  if (d === "A") return "arr";
+  if (d === "D") return "dep";
+  return "";
+}
 function myOrderKeyFromParts(date, dir, flight) {
   const ymd = orderYmd(date);
   const fl = flightKey(flight);
@@ -569,9 +595,22 @@ function myOrderKeyFromParts(date, dir, flight) {
   if (!ymd || !d || !fl) return "";
   return ymd + "|" + d + "|" + fl;
 }
+function orderSchedYmd(r) {
+  // 身份用原定日期，唔好用實際到達／操作日。
+  if (!r) return "";
+  const norm = (y) => {
+    if (!y) return "";
+    const x = (y === "today" || y === "tomorrow") ? orderYmd(y) : String(y);
+    return /^\d{4}-\d{2}-\d{2}$/.test(x) ? x : "";
+  };
+  return norm(r.schedYmd) || norm(r.ymd) || norm(r.date) || "";
+}
+function orderFlightBase(r) {
+  return flightKeyBase(r && r.flight) || flightKey(r && r.flight);
+}
 function myOrderKey(r) {
-  const ymd = (r && (r.ymd || r.opYmd)) || orderYmd(r && r.date) || dutyYmd(r);
-  const fl = flightKey(r && r.flight);
+  const ymd = orderSchedYmd(r);
+  const fl = orderFlightBase(r);
   const d = normOrderDir(r && r.dir);
   if (!ymd || !d || !fl) return "";
   return ymd + "|" + d + "|" + fl;
@@ -622,7 +661,14 @@ function loadMyOrder() {
       if (ymd && arr.length) misc.set(ymd, arr);
     });
     myOrderMisc = misc;
-    if (!Array.isArray(o) && o.on && (myOrder.size || hasMiscItems())) state.myOrderOn = true;
+    const ordered = new Map();
+    const rawAt = (!Array.isArray(o) && o.orderedAt && typeof o.orderedAt === "object") ? o.orderedAt : {};
+    Object.keys(rawAt).forEach(k => {
+      const t = Date.parse(rawAt[k] || "");
+      if (Number.isFinite(t)) ordered.set(k, new Date(t).toISOString());
+    });
+    myOrderOrderedAt = ordered;
+    if (!Array.isArray(o) && o.on && (myOrder.size || hasMiscItems())) setMyOrderView(true);
   } catch (e) {}
 }
 function saveMyOrder() {
@@ -633,8 +679,10 @@ function saveMyOrder() {
     myOrderInfo.forEach((v, k) => { infos[k] = v; });
     const misc = {};
     myOrderMisc.forEach((v, k) => { misc[k] = v; });
+    const orderedAt = {};
+    myOrderOrderedAt.forEach((v, k) => { orderedAt[k] = v; });
     localStorage.setItem(MYORDER_STORE, JSON.stringify({
-      flights: [...myOrder], times, infos, misc, on: !!state.myOrderOn
+      flights: [...myOrder], times, infos, misc, orderedAt, on: !!state.myOrderOn
     }));
   } catch (e) {}
 }
@@ -643,30 +691,36 @@ function resetMyOrder(keepOn) {
   myOrderTimes = new Map();
   myOrderInfo = new Map();
   myOrderMisc = new Map();
-  if (!keepOn) state.myOrderOn = false;
+  myOrderOrderedAt = new Map();
+  if (!keepOn) setMyOrderView(false);
 }
 function applyServerOrders(orders) {
   const next = new Set();
   const times = new Map();
   const infos = new Map();
   const miscMap = new Map();
+  const ordered = new Map();
   (orders || []).forEach(ord => {
     const ymd = orderYmd(ord && ord.ymd);
     if (!ymd) return;
     (ord.flights || []).forEach(item => {
       const fl = flightKey(item && item.flight);
       if (!fl) return;
-      const dir = (item.dir === "A" || item.dir === "D") ? item.dir : "";
+      const dir = normOrderDir(item && item.dir);
       const tm = normOrderTime(item.time);
       const info = String(item.info || "").trim();
+      const atMs = Date.parse(item && item.ordered_at || "");
+      const at = Number.isFinite(atMs) ? new Date(atMs).toISOString() : "";
+      const loose = ymd + "||" + fl;
       if (dir) next.add(ymd + "|" + dir + "|" + fl);
-      else {
-        const loose = ymd + "||" + fl;
-        next.add(loose);
-        if (tm) {
-          if (!times.has(loose)) times.set(loose, new Set());
-          times.get(loose).add(tm);
-        }
+      else next.add(loose);
+      if (at) {
+        ordered.set(loose, at);
+        if (dir) ordered.set(ymd + "|" + dir + "|" + fl, at);
+      }
+      if (tm) {
+        if (!times.has(loose)) times.set(loose, new Set());
+        times.get(loose).add(tm);
       }
       if (info) {
         if (tm) infos.set(ymd + "||" + fl + "|" + tm, info);
@@ -680,7 +734,8 @@ function applyServerOrders(orders) {
   myOrderTimes = times;
   myOrderInfo = infos;
   myOrderMisc = miscMap;
-  if (hasMyOrderData()) state.myOrderOn = true;
+  myOrderOrderedAt = ordered;
+  if (hasMyOrderData()) setMyOrderView(true);
   saveMyOrder();
 }
 async function pullServerMyOrder() {
@@ -699,7 +754,7 @@ function flightsPayloadFromSet() {
   myOrder.forEach(k => {
     const parts = String(k).split("|");
     if (parts.length < 3) return;
-    const ymd = parts[0], dir = parts[1], fl = parts.slice(2).join("|");
+    const ymd = parts[0], dir = normOrderDir(parts[1]), fl = parts.slice(2).join("|");
     if (!byDay.has(ymd)) byDay.set(ymd, []);
     const rec = { flight: fl };
     if (dir === "A" || dir === "D") rec.dir = dir;
@@ -714,10 +769,8 @@ function flightsPayloadFromSet() {
 async function pushServerMyOrder() {
   const byDay = flightsPayloadFromSet();
   const days = [...byDay.keys()];
-  if (!days.length) {
-    try { await authFetch("/api/myorder", { method: "DELETE" }); } catch (e) {}
-    return;
-  }
+  // 本地 days 空咗唔可以清走該職員所有日子。只有「清除 MyOrder」掣先至可以。
+  if (!days.length) return;
   for (const ymd of days) {
     try {
       await authFetch("/api/myorder", {
@@ -742,18 +795,28 @@ function dropMyOrderPick(date, dir, flight) {
     });
   }
 }
+function rowFromSelectedKey(k) {
+  return (ROWS || []).find(r => rowKey(r) === k) || null;
+}
+function myOrderKeyFromSelectedKey(k) {
+  const r = rowFromSelectedKey(k);
+  if (r) return myOrderKey(r);
+  const parts = String(k).split("|");
+  if (parts.length < 3) return "";
+  const fl = parts.slice(2).join("|");
+  return myOrderKeyFromParts(parts[0], parts[1], flightKeyBase(fl) || fl);
+}
 function setMyOrderFromPicks() {
   const picks = [];
   [...selected].forEach(k => {
-    const parts = String(k).split("|");
-    if (parts.length < 3) return;
-    const date = parts[0], dir = parts[1], flight = parts.slice(2).join("|");
-    const mk = myOrderKeyFromParts(date, dir, flight);
+    const r = rowFromSelectedKey(k);
+    const mk = r ? myOrderKey(r) : myOrderKeyFromSelectedKey(k);
     if (!mk) return;
-    picks.push({ date, dir, flight, k });
+    const parts = mk.split("|");
+    picks.push({ date: parts[0], dir: parts[1], flight: parts.slice(2).join("|"), k, mk });
   });
-  const adding = picks.filter(p => !selectedKeyIsMyOrder(p.k));
-  if (adding.length) adding.forEach(p => myOrder.add(myOrderKeyFromParts(p.date, p.dir, p.flight)));
+  const adding = picks.filter(p => !myOrder.has(p.mk) && !selectedKeyIsMyOrder(p.k));
+  if (adding.length) adding.forEach(p => myOrder.add(p.mk));
   else picks.forEach(p => dropMyOrderPick(p.date, p.dir, p.flight));
 }
 function normOrderTime(v) {
@@ -770,18 +833,35 @@ function normOrderTime(v) {
 function rowTimes(r) {
   return [r && r.std, r && r.etd, r && r.atd].map(normOrderTime).filter(Boolean);
 }
+function flightKeyBase(no) {
+  return flightKey(no).replace(/D$/i, "");
+}
+function myOrderYmds(r) {
+  const y = orderSchedYmd(r);
+  return y ? [y] : [];
+}
+function myOrderFlightKeys(r) {
+  const fl = flightKey(r && r.flight);
+  const base = flightKeyBase(r && r.flight);
+  return [...new Set([fl, base].filter(Boolean))];
+}
 function myOrderHas(r) {
   const k = myOrderKey(r);
   if (k && myOrder.has(k)) return true;
-  const ymd = (r && (r.ymd || r.opYmd)) || orderYmd(r && r.date) || dutyYmd(r);
-  const fl = flightKey(r && r.flight);
-  if (!ymd || !fl) return false;
-  const loose = ymd + "||" + fl;
-  if (myOrder.has(loose)) return true;
-  // Writer stores A/D; older local keys and official rows may use arr/dep.
   const d = normOrderDir(r && r.dir);
-  if (d === "A" && (myOrder.has(ymd + "|arr|" + fl) || myOrder.has(ymd + "|A|" + fl))) return true;
-  if (d === "D" && (myOrder.has(ymd + "|dep|" + fl) || myOrder.has(ymd + "|D|" + fl))) return true;
+  const ymds = myOrderYmds(r);
+  const fls = myOrderFlightKeys(r);
+  for (const ymd of ymds) {
+    for (const fl of fls) {
+      if (myOrder.has(ymd + "||" + fl)) return true;
+      if (d === "A" || !d) {
+        if (myOrder.has(ymd + "|A|" + fl) || myOrder.has(ymd + "|arr|" + fl)) return true;
+      }
+      if (d === "D" || !d) {
+        if (myOrder.has(ymd + "|D|" + fl) || myOrder.has(ymd + "|dep|" + fl)) return true;
+      }
+    }
+  }
   return false;
 }
 function hasMiscItems() {
@@ -792,7 +872,13 @@ function hasMiscItems() {
   return false;
 }
 function hasMyOrderData() {
-  return myOrder.size > 0 || hasMiscItems();
+  if (hasMiscItems()) return true;
+  const now = hkNow().getTime();
+  for (const k of myOrder) {
+    const r = rowForStoredOrderKey(k);
+    if (r && !shouldDropMyOrderFlight(r, now)) return true;
+  }
+  return false;
 }
 function miscItemsForDate(ymd) {
   return visibleMiscItems((ymd && myOrderMisc.get(ymd)) || []).map(miscItemText);
@@ -844,14 +930,126 @@ function flightActualStamp(r) {
   if (!r || !r.atd) return null;
   return actualStamp(r.atd, r);
 }
+function writtenTimeOf(r) {
+  const ymds = myOrderYmds(r);
+  const fls = myOrderFlightKeys(r);
+  for (const ymd of ymds) {
+    for (const fl of fls) {
+      const tset = myOrderTimes.get(ymd + "||" + fl);
+      if (tset && tset.size) return [...tset][0];
+    }
+  }
+  return "";
+}
+function hkYmdAt(ms) {
+  const d = new Date(ms);
+  const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" });
+  const p = {};
+  for (const x of fmt.formatToParts(d)) p[x.type] = x.value;
+  return p.year + "-" + p.month + "-" + p.day;
+}
+function orderSchedStamp(r, now) {
+  if (!r) return null;
+  const clock = writtenTimeOf(r) || r.std || r.etd || "";
+  if (!clock) return null;
+  const schedYmd = r.schedYmd || "";
+  const opYmd = r.opYmd || "";
+  const ymd = schedYmd || r.ymd || dutyYmd(r);
+  let at = dayStamp(ymd, clock);
+  if (!at) return null;
+  const stdAt = (r.std && r.std !== clock) ? dayStamp(schedYmd || ymd, r.std) : (r.std ? dayStamp(schedYmd || ymd, r.std) : null);
+  if (stdAt && at.getTime() < stdAt.getTime() - 6 * 60 * 60 * 1000) {
+    at = new Date(at.getTime() + 24 * 60 * 60 * 1000);
+  } else if (opYmd && schedYmd && opYmd > schedYmd) {
+    const opAt = dayStamp(opYmd, clock);
+    if (opAt && (!stdAt || opAt.getTime() >= stdAt.getTime() - 6 * 60 * 60 * 1000)) at = opAt;
+  }
+  // 午夜／過日唔按日期拎走：00:xx 寫喺原日係第二日朝早，唔係當日已經過去嘅鐘點。
+  const hm = parseHms(clock);
+  const nowMs = (now != null ? now : hkNow().getTime());
+  const today = hkYmdAt(nowMs);
+  // Only roll once: if STD/op wrap already moved the stamp off the order day, stop.
+  if (hm && (hm.h * 60 + hm.m) < 12 * 60 && hkYmdAt(at.getTime()) === ymd) {
+    const rolled = new Date(at.getTime() + 24 * 60 * 60 * 1000);
+    if (ymd < today) at = rolled;
+    else if (ymd === today && at.getTime() < nowMs - 6 * 60 * 60 * 1000 && rolled.getTime() <= nowMs + 6 * 60 * 60 * 1000) at = rolled;
+  }
+  return at;
+}
+function officialMyOrderActualMs(r, now) {
+  // Official ATA/ATD only: HKIA At gate / Dep. Landed is not official arrival actual.
+  if (!r || !hasVal(r.atd) || !isActualStatus(r.status)) return null;
+  const at = actualStamp(r.atd, r, now);
+  return at ? at.getTime() : null;
+}
+function orderReceiptIso(r) {
+  if (!r) return "";
+  const direct = Date.parse(r.ordered_at || "");
+  if (Number.isFinite(direct)) return new Date(direct).toISOString();
+  const d = normOrderDir(r.dir);
+  for (const ymd of myOrderYmds(r)) {
+    for (const fl of myOrderFlightKeys(r)) {
+      const keys = [ymd + "||" + fl];
+      if (d) keys.push(ymd + "|" + d + "|" + fl);
+      keys.push(ymd + "|A|" + fl, ymd + "|D|" + fl, ymd + "|arr|" + fl, ymd + "|dep|" + fl);
+      for (const k of keys) {
+        const at = myOrderOrderedAt.get(k);
+        if (at) return at;
+      }
+    }
+  }
+  return "";
+}
+function receiptIsHkToday(r, now) {
+  const iso = orderReceiptIso(r);
+  const t = Date.parse(iso || "");
+  if (!Number.isFinite(t)) return false;
+  return hkYmdAt(t) === hkYmdAt(now);
+}
 function shouldDropMyOrderFlight(r, now) {
   if (!r) return false;
+  // 撳 Done 即時拎走；否則官方 ATA/ATD（At gate / Dep）加 24 小時先拎走。
+  // 冇官方實際就只留香港今日同聽日。昨日航班要有今日 WhatsApp 寫入先留。
+  // 唔好用 MyOrder 寫入／預定時間當 ATA/ATD。雜項過期唔行呢條。
   if (hiddenByDone(r)) return true;
-  const at = flightActualStamp(r);
-  if (!at) return false;
-  const wait = r.dir === "arr" ? MYORDER_ARR_EXPIRE_MS : r.dir === "dep" ? MYORDER_DEP_EXPIRE_MS : 0;
-  if (!wait) return false;
-  return now - at.getTime() >= wait;
+  const officialMs = officialMyOrderActualMs(r, now);
+  if (officialMs != null) return now >= officialMs + 24 * 60 * 60 * 1000;
+  const ymd = orderSchedYmd(r);
+  const today = hkYmdAt(now);
+  if (!ymd || !today) return false;
+  if (ymd === today || ymd === shiftYmd(today, 1)) return false;
+  if (ymd === shiftYmd(today, -1) && receiptIsHkToday(r, now)) return false;
+  if (ymd < today) return true;
+  return today >= shiftYmd(ymd, 2);
+}
+function rowForStoredOrderKey(k) {
+  const parts = String(k).split("|");
+  if (parts.length < 3) return null;
+  const ymd = parts[0];
+  const dirRaw = parts[1];
+  const fl = parts.slice(2).join("|");
+  const base = flightKeyBase(fl) || flightKey(fl);
+  const wantDir = normOrderDir(dirRaw);
+  const hit = (ROWS || []).find(r => {
+    if (!r || orderSchedYmd(r) !== ymd || orderFlightBase(r) !== base) return false;
+    const rd = normOrderDir(r.dir);
+    return !wantDir || !rd || rd === wantDir;
+  });
+  if (hit) return hit;
+  const dir = wantDir === "A" ? "arr" : wantDir === "D" ? "dep" : "";
+  return {
+    ymd: ymd, schedYmd: ymd, date: ymd, dir: dir, flight: fl,
+    std: "", etd: "", atd: "", status: "",
+    ordered_at: myOrderOrderedAt.get(k) || myOrderOrderedAt.get(ymd + "||" + (flightKey(fl) || fl)) || ""
+  };
+}
+function clientMayPersistDrop(r, now) {
+  if (!r) return false;
+  if (hiddenByDone(r)) return true;
+  const officialMs = officialMyOrderActualMs(r, now);
+  if (officialMs != null) return now >= officialMs + 24 * 60 * 60 * 1000;
+  if (!orderReceiptIso(r)) return false;
+  return shouldDropMyOrderFlight(r, now);
 }
 
 let persistPruneTimer = 0;
@@ -911,14 +1109,15 @@ function pruneExpiredMyOrder() {
   const changedDays = new Set();
   const drop = [];
   (ROWS || []).forEach(r => {
-    if (!myOrderHas(r) || !shouldDropMyOrderFlight(r, now)) return;
+    if (!myOrderHas(r) || !clientMayPersistDrop(r, now)) return;
     drop.push({
-      ymd: (r && (r.ymd || r.opYmd)) || orderYmd(r && r.date) || dutyYmd(r),
+      ymd: orderSchedYmd(r),
+      schedYmd: orderSchedYmd(r),
       date: r.date,
       dir: r.dir,
-      flight: r.flight
+      flight: orderFlightBase(r) || r.flight
     });
-    changedDays.add((r && (r.ymd || r.opYmd)) || orderYmd(r && r.date) || dutyYmd(r));
+    changedDays.add(orderSchedYmd(r));
   });
   if (drop.length) {
     removeFlightsFromLocalMyOrder(drop);
@@ -933,7 +1132,7 @@ function pruneExpiredMyOrder() {
       changed = true;
     }
   }
-  if (!hasMyOrderData()) state.myOrderOn = false;
+  if (!hasMyOrderData()) setMyOrderView(false);
   if (changed) {
     saveMyOrder();
     schedulePersistPrune([...changedDays], drop);
@@ -941,13 +1140,15 @@ function pruneExpiredMyOrder() {
   return changed;
 }
 function selectedKeyIsMyOrder(k) {
+  const mk = myOrderKeyFromSelectedKey(k);
+  if (mk && myOrder.has(mk)) return true;
+  const r = rowFromSelectedKey(k);
+  if (r && myOrderHas(r)) return true;
   const parts = String(k).split("|");
   if (parts.length < 3) return false;
-  const date = parts[0], dir = parts[1], flight = parts.slice(2).join("|");
-  const mk = myOrderKeyFromParts(date, dir, flight);
-  if (mk && myOrder.has(mk)) return true;
+  const date = parts[0], flight = parts.slice(2).join("|");
   const ymd = orderYmd(date);
-  const fl = flightKey(flight);
+  const fl = flightKeyBase(flight) || flightKey(flight);
   const loose = (ymd && fl) ? (ymd + "||" + fl) : "";
   return !!(loose && myOrder.has(loose));
 }
@@ -958,7 +1159,7 @@ function extraPickCount() {
 }
 function picksFromMyOrder() {
   const keys = new Set();
-  (ROWS || []).forEach(r => {
+  displayRows().forEach(r => {
     if (myOrderHas(r)) keys.add(rowKey(r));
   });
   return keys;
@@ -968,6 +1169,7 @@ function removeSelectedFlights() {
     const parts = String(k).split("|");
     if (parts.length >= 3) {
       const date = parts[0], dir = parts[1], flight = parts.slice(2).join("|");
+      rememberPersistDrop({ ymd: orderYmd(date), date, dir, flight });
       const mk = myOrderKeyFromParts(date, dir, flight);
       const ymd = orderYmd(date);
       const fl = flightKey(flight);
@@ -983,7 +1185,7 @@ function removeSelectedFlights() {
     }
     selected.delete(k);
   });
-  if (!hasMyOrderData()) state.myOrderOn = false;
+  if (!hasMyOrderData()) setMyOrderView(false);
   if (!selected.size) state.onlyPicked = false;
 }
 let timer = null;
@@ -1073,7 +1275,7 @@ function dayStamp(ymd, timeStr) {
   if (!hm || !ymd) return null;
   return new Date(ymd + "T" + pad2(hm.h) + ":" + pad2(hm.m) + ":" + pad2(hm.s) + "+08:00");
 }
-function actualStamp(timeStr, r) {
+function actualStamp(timeStr, r, now) {
   const opYmd = (r && (r.opYmd || r.ymd)) || dutyYmd(r);
   let at = dayStamp(opYmd, timeStr);
   if (!at) return null;
@@ -1081,6 +1283,12 @@ function actualStamp(timeStr, r) {
   const std = r ? dayStamp(schedYmd, r.std) : null;
   if (schedYmd === opYmd && std && at.getTime() < std.getTime() - 6 * 60 * 60 * 1000) {
     at = new Date(at.getTime() + 24 * 60 * 60 * 1000);
+  } else if (std && at.getTime() > std.getTime() + 6 * 60 * 60 * 1000) {
+    const ts = (now || hkNow()).getTime();
+    if (at.getTime() > ts + 5 * 60 * 1000) {
+      const rolled = new Date(at.getTime() - 24 * 60 * 60 * 1000);
+      if (rolled.getTime() <= ts + 5 * 60 * 1000) at = rolled;
+    }
   }
   return at;
 }
@@ -1122,8 +1330,8 @@ function isHidden(r) {
 
 function removeFlightsFromLocalMyOrder(flights) {
   (flights || []).forEach(f => {
-    const ymd = orderYmd(f.ymd || f.date);
-    const fl = flightKey(f.flight);
+    const ymd = orderSchedYmd(f) || orderYmd(f.ymd || f.date);
+    const fl = orderFlightBase(f) || flightKey(f.flight);
     if (!ymd || !fl) return;
     const dirs = [];
     const raw = String(f.dir || "").toLowerCase();
@@ -1144,11 +1352,13 @@ function removeFlightsFromLocalMyOrder(flights) {
       const parts = String(k).split("|");
       if (parts.length < 3) return;
       const ky = orderYmd(parts[0]);
-      const kf = flightKey(parts.slice(2).join("|"));
-      if (ky === ymd && kf === fl) selected.delete(k);
+      const raw = parts.slice(2).join("|");
+      const kf = flightKey(raw);
+      const kb = flightKeyBase(raw);
+      if (ky === ymd && (kf === fl || kb === fl)) selected.delete(k);
     });
   });
-  if (!hasMyOrderData()) state.myOrderOn = false;
+  if (!hasMyOrderData()) setMyOrderView(false);
   saveMyOrder();
   savePicks();
 }
@@ -1156,14 +1366,14 @@ function removeFlightsFromLocalMyOrder(flights) {
 function ymdsFromFlights(flights) {
   const days = new Set();
   (flights || []).forEach(f => {
-    const ymd = orderYmd(f.ymd || f.date);
+    const ymd = orderSchedYmd(f) || orderYmd(f.ymd || f.date);
     if (ymd) days.add(ymd);
   });
   return [...days];
 }
 function rememberDoneFlights(flights) {
   (flights || []).forEach(f => {
-    const k = doneHideKeyFromParts(f.ymd || f.date, f.dir || "dep", f.flight);
+    const k = doneHideKeyFromParts(orderSchedYmd(f) || f.ymd || f.date, f.dir || "dep", orderFlightBase(f) || f.flight);
     if (k) doneHidden.add(k);
   });
   // Drop hidden rows from the current tick set.
@@ -1194,11 +1404,57 @@ async function pullSentDoneHides() {
   } catch (e) {}
 }
 
+function sameOrderIdentity(a, b) {
+  return !!(a && b && orderSchedYmd(a) && orderSchedYmd(a) === orderSchedYmd(b)
+    && normOrderDir(a.dir) === normOrderDir(b.dir)
+    && orderFlightBase(a) && orderFlightBase(a) === orderFlightBase(b));
+}
+function myOrderEntryCovered(e, rows) {
+  return (rows || []).some(r => myOrderHas(r) && sameOrderIdentity(e, r) && (rowListDir(r) === "arr" || rowListDir(r) === "dep"));
+}
+function inferMyOrderListDir(dirRaw, fl, ymd) {
+  const d = normOrderDir(dirRaw);
+  if (d === "A") return "arr";
+  if (d === "D") return "dep";
+  const base = flightKeyBase(fl) || flightKey(fl);
+  const hit = (ROWS || []).find(r => r && orderSchedYmd(r) === ymd && orderFlightBase(r) === base && (rowListDir(r) === "arr" || rowListDir(r) === "dep"));
+  if (hit) return rowListDir(hit);
+  return "dep";
+}
+function syntheticMyOrderRows(all) {
+  const out = [];
+  const seen = new Set();
+  myOrder.forEach(k => {
+    const parts = String(k).split("|");
+    if (parts.length < 3) return;
+    const ymd = parts[0], dirRaw = parts[1], fl = parts.slice(2).join("|");
+    const dir = inferMyOrderListDir(dirRaw, fl, ymd);
+    const base = flightKeyBase(fl) || flightKey(fl);
+    if (!ymd || !base || seen.has(ymd + "|" + dir + "|" + base)) return;
+    const tset = myOrderTimes.get(ymd + "||" + fl) || myOrderTimes.get(ymd + "||" + base);
+    const time = (tset && tset.size) ? [...tset][0] : "";
+    out.push({
+      ymd: ymd, schedYmd: ymd, date: ymd, opYmd: "",
+      dir: dir,
+      flight: fl, al: airlineOf(fl) || "",
+      std: time, etd: "", atd: "", st: "", status: "", src: "MyOrder"
+    });
+    seen.add(ymd + "|" + dir + "|" + base);
+  });
+  return all ? out : out.filter(e => !myOrderEntryCovered(e, ROWS));
+}
+function displayRows() {
+  const rows = ROWS || [];
+  if (!(state.myOrderOn && hasMyOrderData())) return rows;
+  const extra = syntheticMyOrderRows();
+  return extra.length ? rows.concat(extra) : rows;
+}
 function visibleMyOrderCount() {
   const seen = new Set();
   let n = 0;
-  for (const r of ROWS || []) {
-    if (!myOrderHas(r) || isHidden(r)) continue;
+  const now = hkNow().getTime();
+  for (const r of displayRows()) {
+    if (!myOrderHas(r) || hiddenByDone(r) || shouldDropMyOrderFlight(r, now)) continue;
     const k = myOrderKey(r) || rowKey(r);
     if (!k || seen.has(k)) continue;
     seen.add(k);
@@ -1220,24 +1476,34 @@ function statusTone(s) {
 }
 function kindLabel(r) { return isCargo(r) ? "貨機" : "客機"; }
 function srcLabel(s) { return s || "—"; }
-function pass(r) {
-  if (isHidden(r)) return false;
+function passViewFilters(r) {
   if (state.q) {
     const q = state.q.toLowerCase();
     const bag = (r.flight + " " + r.route + " " + r.type + " " + r.st + " " + r.ha + " " + (r.src||"")).toLowerCase();
     if (!bag.includes(q)) return false;
   }
-  if (state.myOrderOn && hasMyOrderData()) return myOrderHas(r);
   if (state.date !== "all") {
     const tabYmd = state.date === "today" ? hkYmd(0) : state.date === "tomorrow" ? hkYmd(1) : state.date;
     const rowYmd = r.ymd || dutyYmd(r);
     if (rowYmd !== tabYmd) return false;
   }
-  if (state.dir !== "all" && r.dir !== state.dir) return false;
+  if (state.dir === "arr" || state.dir === "dep") {
+    const d = rowListDir(r) || r.dir;
+    if (d !== state.dir) return false;
+  }
   if (!isAllAirlines() && selectedAirlines().indexOf(r.al) < 0) return false;
   if (state.kind === "pax" && isCargo(r)) return false;
   if (state.kind === "cargo" && !isCargo(r)) return false;
   return true;
+}
+function pass(r) {
+  if (state.myOrderOn && hasMyOrderData()) {
+    if (hiddenByDone(r) || shouldDropMyOrderFlight(r, hkNow().getTime())) return false;
+    if (!myOrderHas(r)) return false;
+    return passViewFilters(r);
+  }
+  if (isHidden(r)) return false;
+  return passViewFilters(r);
 }
 function timeKey(r) { return hhmm(r.atd || r.etd || r.std).replace("—", "99:99"); }
 function rowSort(a, b) {
@@ -1260,14 +1526,16 @@ function toggleAirline(val) {
   else als.push(val);
   state.al = (!als.length || als.length === AIRLINES.length) ? "all" : als;
 }
+function chipIsOn(key, val) {
+  return state[key] === val;
+}
 function renderSeg(id, key, opts) {
   const el = document.getElementById(id);
   el.innerHTML = opts.map(([val, lab]) =>
-    `<button type="button" data-val="${val}" class="${state[key]===val?"on":""}">${lab}</button>`
+    `<button type="button" data-val="${val}" class="${chipIsOn(key, val)?"on":""}">${lab}</button>`
   ).join("");
   el.querySelectorAll("button").forEach(btn => {
     btn.addEventListener("click", () => {
-      if (state.myOrderOn) { state.myOrderOn = false; saveMyOrder(); }
       state[key] = btn.getAttribute("data-val");
       saveFilters();
       render();
@@ -1276,14 +1544,14 @@ function renderSeg(id, key, opts) {
 }
 function renderAirlineSeg() {
   const el = document.getElementById("f-al");
-  const allOn = !state.myOrderOn && isAllAirlines();
+  const allOn = isAllAirlines();
   const als = selectedAirlines();
   const myOn = !!(state.myOrderOn && hasMyOrderData());
   const opts = [["all","全部航空"]].concat(AIRLINES.map(a => [a, a]));
   const myLab = "MyOrder" + (hasMyOrderData() ? " (" + visibleMyOrderCount() + ")" : "");
   const myBtn = `<button type="button" data-val="myorder" class="${myOn?"on":""}"${hasMyOrderData()?"":" disabled"}>${myLab}</button>`;
   el.innerHTML = myBtn + opts.map(([val, lab]) => {
-    const on = !myOn && (val === "all" ? allOn : (!allOn && als.indexOf(val) >= 0));
+    const on = (val === "all" ? allOn : (!allOn && als.indexOf(val) >= 0));
     return `<button type="button" data-val="${val}" class="${on?"on":""}">${lab}</button>`;
   }).join("");
   el.querySelectorAll("button").forEach(btn => {
@@ -1291,12 +1559,11 @@ function renderAirlineSeg() {
       const val = btn.getAttribute("data-val");
       if (val === "myorder") {
         if (!hasMyOrderData()) return;
-        state.myOrderOn = !state.myOrderOn;
+        setMyOrderView(!state.myOrderOn);
         saveMyOrder();
         render();
         return;
       }
-      if (state.myOrderOn) state.myOrderOn = false;
       toggleAirline(val);
       saveFilters();
       saveMyOrder();
@@ -1304,10 +1571,59 @@ function renderAirlineSeg() {
     });
   });
 }
+function isEarlyArrival(r) {
+  const sched = orderSchedYmd(r);
+  if (!sched) return false;
+  const op = (r && r.opYmd) || "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(op) && op < sched) return true;
+  const t = r && r.atd;
+  if (!t) return false;
+  const at = actualStamp(t, r);
+  if (!at) return false;
+  return hkYmdOf(at) < sched;
+}
+function operationYmdOf(r) {
+  const op = (r && r.opYmd) || "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(op)) return op;
+  const t = r && r.atd;
+  if (t) {
+    const at = actualStamp(t, r);
+    if (at) return hkYmdOf(at);
+  }
+  return "";
+}
+function myOrderFlightLabel(r) {
+  // A：原定日 = 到達／操作日，而且係今日或聽日（正常當日）→ 只顯班號，唔好（日期）
+  // B：到達／操作日早於原定日（早到）→ 班號＋（原定日）＋早到；括號入面係原定日
+  // C：到達日晚於原定日（延過午夜）→ 班號加 D，唔好括號日期
+  // 舊日未撳 Done 仍留低嘅班：唔當 A，要顯（原定日），以免當成今日班
+  const raw = (r && r.flight) || "";
+  const sched = orderSchedYmd(r);
+  const day = sched ? dateTabLabel(sched) : "";
+  const op = operationYmdOf(r);
+  const base = orderFlightBase(r) || String(raw).replace(/\s+/g, "").toUpperCase();
+  if (op && sched && op > sched) {
+    return /D$/i.test(String(raw).replace(/\s+/g, "")) ? raw : (base ? base + "D" : raw);
+  }
+  if (isEarlyArrival(r)) {
+    return raw + (day ? "（" + day + "）" : "") + "早到";
+  }
+  const today = hkYmd(0);
+  const tomorrow = hkYmd(1);
+  if (sched && (sched === today || sched === tomorrow) && (!op || op === sched)) {
+    return raw;
+  }
+  if (day) return raw + "（" + day + "）";
+  return raw;
+}
+function flightCellText(r) {
+  if (state.myOrderOn && hasMyOrderData()) return myOrderFlightLabel(r);
+  return (r && r.flight) || "";
+}
 function cell(v) { return v ? esc(v) : "—"; }
 function orderInfoOf(r) {
-  const ymd = (r && (r.ymd || r.opYmd)) || orderYmd(r && r.date) || dutyYmd(r);
-  const fl = flightKey(r && r.flight);
+  const ymd = orderSchedYmd(r);
+  const fl = orderFlightBase(r);
   if (!ymd || !fl) return "";
   for (const tm of rowTimes(r)) {
     const v = myOrderInfo.get(ymd + "||" + fl + "|" + tm);
@@ -1338,9 +1654,10 @@ function table(list, dir) {
     const times = `<td class="time">${hhmm(r.std)}</td><td class="time">${hhmm(r.etd)}</td><td class="time">${hhmm(r.atd)}</td>`;
     const stCell = `<td class="${statusTone(r.status)}">${cell(r.status)}</td>`;
     const on = selected.has(rowKey(r));
+    const flightLab = flightCellText(r);
     const pick = `<td class="pick"><input type="checkbox" class="pick-box" data-key="${esc(rowKey(r))}" ${on?"checked":""} aria-label="選擇 ${esc(r.flight)}"></td>`;
     const infoCell = showInfo ? `<td class="info">${infoCellHtml(r)}</td>` : "";
-    const mid = `${pick}<td class="flight">${esc(r.flight)}</td>${times}<td>${cell(primaryStand(r.st))}</td>${infoCell}<td class="ac-reg">${cell(r.reg)}</td>${stCell}<td>${r.type?esc(r.type)+cap:"—"}</td><td>${cell(r.route)}</td>`;
+    const mid = `${pick}<td class="flight">${esc(flightLab)}</td>${times}<td>${cell(primaryStand(r.st))}</td>${infoCell}<td class="ac-reg">${cell(r.reg)}</td>${stCell}<td>${r.type?esc(r.type)+cap:"—"}</td><td>${cell(r.route)}</td>`;
     if (dir === "arr") {
       return `<tr class="${cargo?"cargo":"pax"}">${mid}<td>${cell(r.br)}</td><td>${kind}</td><td>${cell(r.ha)}</td></tr>`;
     }
@@ -1366,6 +1683,120 @@ function filtersSig() {
 }
 let lastFilterSig = "";
 let renderFrame = 0;
+let pinnedView = null;
+let pinDepth = 0;
+function viewKeyOf(el) {
+  if (!el) return "";
+  const sec = el.closest("section");
+  const secId = (sec && sec.id) || el.id || "";
+  if (el.tagName === "TR") {
+    const fl = el.querySelector("td.flight");
+    return "row:" + secId + ":" + (fl ? fl.textContent.replace(/\s+/g, "") : "");
+  }
+  if (el.classList && el.classList.contains("sec-actions")) return "acts:" + secId;
+  if (el.matches && el.matches("h2.sec-title")) return "h2:" + secId;
+  if (el.tagName === "SECTION" && el.id) return "sec:" + el.id;
+  if (el.closest && el.closest("footer")) return "footer";
+  return secId ? "sec:" + secId : "";
+}
+function elForViewKey(key) {
+  if (!key) return null;
+  if (key === "footer") return document.querySelector("footer");
+  const parts = String(key).split(":");
+  const kind = parts[0];
+  const secId = parts[1] || "";
+  const flight = parts[2] || "";
+  const sec = secId ? document.getElementById(secId) : null;
+  const secOk = !!(sec && sec.style.display !== "none");
+  if (kind === "row") {
+    if (secOk && flight) {
+      const td = [...sec.querySelectorAll("td.flight")].find(n => n.textContent.replace(/\s+/g, "") === flight);
+      if (td) return td.closest("tr");
+    }
+    if (secOk) return sec.querySelector(".sec-actions") || sec.querySelector("h2.sec-title") || sec;
+    return null;
+  }
+  if (kind === "acts") return secOk ? (sec.querySelector(".sec-actions") || sec) : null;
+  if (kind === "h2") return secOk ? (sec.querySelector("h2.sec-title") || sec) : null;
+  if (kind === "sec") return secOk ? sec : null;
+  return document.getElementById(key);
+}
+function captureView() {
+  const header = document.querySelector("header");
+  const headerBox = header ? header.getBoundingClientRect() : null;
+  const headerH = headerBox ? headerBox.height : 0;
+  const wraps = {};
+  ["box-arr", "box-dep", "box-misc"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) wraps[id] = el.scrollLeft;
+  });
+  const yPt = Math.min(window.innerHeight - 12, Math.max((headerBox ? headerBox.bottom : 0) + 10, 12));
+  const xPt = Math.min(window.innerWidth - 12, Math.max(12, window.innerWidth / 2));
+  let hit = document.elementFromPoint(xPt, yPt);
+  if (hit && header && header.contains(hit)) hit = null;
+  const anchor = hit && (
+    hit.closest("tr") ||
+    hit.closest(".sec-actions") ||
+    hit.closest("h2.sec-title") ||
+    hit.closest("section") ||
+    hit.closest("footer")
+  );
+  return {
+    x: window.scrollX || window.pageXOffset || 0,
+    y: window.scrollY || window.pageYOffset || 0,
+    headerH,
+    key: viewKeyOf(anchor),
+    offset: anchor ? anchor.getBoundingClientRect().top : 0,
+    wraps
+  };
+}
+function restoreView(snap) {
+  if (!snap) return;
+  if (document.getElementById("modal-mask") && document.getElementById("modal-mask").classList.contains("open")) return;
+  const apply = () => {
+    if (document.getElementById("modal-mask") && document.getElementById("modal-mask").classList.contains("open")) return;
+    if (snap.wraps) {
+      Object.keys(snap.wraps).forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.scrollLeft = snap.wraps[id];
+      });
+    }
+    const el = elForViewKey(snap.key);
+    if (el) {
+      const delta = el.getBoundingClientRect().top - snap.offset;
+      if (delta) window.scrollBy(0, delta);
+      return;
+    }
+    const header = document.querySelector("header");
+    const headerH = header ? header.getBoundingClientRect().height : 0;
+    window.scrollTo(snap.x, Math.max(0, snap.y + (headerH - (snap.headerH || 0))));
+  };
+  apply();
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
+  });
+}
+function pinView() {
+  if (!pinDepth) pinnedView = captureView();
+  pinDepth++;
+}
+function unpinView() {
+  if (pinDepth) pinDepth--;
+  if (!pinDepth && pinnedView) {
+    const snap = pinnedView;
+    pinnedView = null;
+    restoreView(snap);
+  }
+}
+function withPinnedView(fn) {
+  pinView();
+  try { return fn(); }
+  finally { unpinView(); }
+}
+function blurIfDisabling(el, on) {
+  if (el && on && document.activeElement === el) el.blur();
+}
 function scheduleRender() {
   if (renderFrame) return;
   renderFrame = requestAnimationFrame(() => {
@@ -1374,19 +1805,38 @@ function scheduleRender() {
   });
 }
 function render() {
+  pinView();
+  try {
+  const dateTabOpts = activeDateTabs();
   const sig = filtersSig();
   if (sig !== lastFilterSig) {
     lastFilterSig = sig;
-    renderSeg("f-date", "date", dateTabs());
+    renderSeg("f-date", "date", dateTabOpts);
     renderSeg("f-dir", "dir", [["arr","入口"],["dep","離港"]]);
     renderAirlineSeg();
     renderSeg("f-kind", "kind", [["pax","客機"],["cargo","貨機"]]);
   }
   const myView = !!(state.myOrderOn && hasMyOrderData());
-  const showArr = myView || state.dir !== "dep";
-  const showDep = myView || state.dir !== "arr";
-  const arrList = showArr ? ROWS.filter(r => r.dir === "arr" && pass(r)).sort(rowSort) : [];
-  const depList = showDep ? ROWS.filter(r => r.dir === "dep" && pass(r)).sort(rowSort) : [];
+  const showArr = state.dir !== "dep";
+  const showDep = state.dir !== "arr";
+  const viewRows = (displayRows() || []).filter(Boolean);
+  let arrList = [];
+  let depList = [];
+  try {
+    arrList = showArr ? viewRows.filter(r => rowListDir(r) === "arr" && pass(r)).sort(rowSort) : [];
+    depList = showDep ? viewRows.filter(r => rowListDir(r) === "dep" && pass(r)).sort(rowSort) : [];
+    if (myView && visibleMyOrderCount() > 0 && !arrList.length && !depList.length) {
+      const extra = (syntheticMyOrderRows(true) || []).filter(Boolean).filter(pass);
+      arrList = showArr ? extra.filter(r => rowListDir(r) === "arr").sort(rowSort) : [];
+      depList = showDep ? extra.filter(r => rowListDir(r) === "dep" || !rowListDir(r)).sort(rowSort) : [];
+    }
+  } catch (err) {
+    const extra = (syntheticMyOrderRows(true) || []).filter(Boolean).filter(r => {
+      try { return pass(r); } catch (e) { return true; }
+    });
+    arrList = showArr ? extra.filter(r => rowListDir(r) === "arr").sort(rowSort) : [];
+    depList = showDep ? extra.filter(r => rowListDir(r) === "dep" || !rowListDir(r)).sort(rowSort) : [];
+  }
   document.getElementById("sec-arr").style.display = (showArr && (arrList.length || !myView)) ? "" : "none";
   document.getElementById("sec-dep").style.display = (showDep && (depList.length || !myView)) ? "" : "none";
   document.getElementById("c-arr").textContent = showArr ? "（" + arrList.length + "）" : "";
@@ -1409,6 +1859,7 @@ function render() {
   bindPicks();
   syncPickChrome();
   syncEscortButtons();
+  } finally { unpinView(); }
 }
 function syncPickChrome() {
   const n = selected.size;
@@ -1452,8 +1903,10 @@ function onPickChange(e) {
   }
   savePicks();
   if (!selected.size) state.onlyPicked = false;
-  syncPickChrome();
-  syncEscortButtons();
+  withPinnedView(() => {
+    syncPickChrome();
+    syncEscortButtons();
+  });
 }
 function bindPicks() {
   ["box-arr", "box-dep"].forEach(id => {
@@ -1507,7 +1960,7 @@ async function fetchJson(url, opts, ms) {
   try {
     const res = await fetch(url, Object.assign({ credentials: "same-origin" }, opts || {}, { signal: ctrl.signal }));
     if (res.status === 401) {
-      onAuthExpired();
+      // Data proxies (fv / HKIA / FR24) can return 401; do not log the staff out.
       throw new Error("http 401");
     }
     if (!res.ok) throw new Error("http " + res.status);
@@ -1673,13 +2126,21 @@ function dateTabLabel(df) {
   return String(+m[2]) + months[+m[1] - 1];
 }
 function dateTabs() {
-  return [
-    ["today", dateTabLabel("today")],
-    ["tomorrow", dateTabLabel("tomorrow")]
-  ];
+  const tabs = [];
+  const yest = hkYmd(-1);
+  const now = hkNow().getTime();
+  const keepYest = !!(state.myOrderOn && (
+    [...myOrder].some(k => String(k).startsWith(yest + "|") && !shouldDropMyOrderFlight(rowForStoredOrderKey(k), now))
+    || myOrderMisc.has(yest)
+  ));
+  if (keepYest) tabs.push([yest, dateTabLabel(yest)]);
+  tabs.push(["today", dateTabLabel("today")], ["tomorrow", dateTabLabel("tomorrow")]);
+  return tabs;
 }
-function flightKeyBase(no) {
-  return flightKey(no).replace(/D$/i, "");
+function activeDateTabs() {
+  const tabs = dateTabs();
+  if (state.date !== "all" && !tabs.some(t => t[0] === state.date)) state.date = "today";
+  return tabs;
 }
 loadMyOrder();
 function parseHkiaStatus(s) {
@@ -2826,12 +3287,19 @@ async function fillMissingRegsInBackground(gen, fvRows, map) {
 }
 async function ensureFreshApp() {
   try {
-    const res = await fetch("/index.html?v=" + Date.now(), { cache: "no-store", credentials: "same-origin" });
+    // HTML 轉版檢查會撞中間層把 ?t= 剝走，iPhone 快取亦可能再載舊版造成重整循環。
+    // 改拉不需登入的 /api/app-ver。
+    const res = await fetch("/api/app-ver?t=" + Date.now(), { cache: "no-store", credentials: "same-origin" });
     if (!res.ok) return false;
-    const html = await res.text();
-    const m = html.match(/APP_VER\s*=\s*"([^"]+)"/);
-    if (m && m[1] && m[1] !== APP_VER) {
-      location.reload();
+    const data = await res.json();
+    const ver = data && data.app;
+    if (ver && ver !== APP_VER) {
+      const next = new URL("/b/" + encodeURIComponent(ver), location.origin);
+      const cur = new URL(location.href);
+      cur.searchParams.forEach((v, k) => {
+        if (k !== "app" && k !== "t" && k !== "v") next.searchParams.set(k, v);
+      });
+      location.replace(next.pathname + next.search + cur.hash);
       return true;
     }
   } catch (e) {}
@@ -3074,13 +3542,15 @@ document.getElementById("btn-save-myorder").addEventListener("click", () => {
   setMyOrderFromPicks();
   selected.clear();
   if (!selected.size) state.onlyPicked = false;
-  state.myOrderOn = hasMyOrderData();
+  setMyOrderView(hasMyOrderData());
   savePicks();
   saveMyOrder();
   pushServerMyOrder();
   render();
 });
 document.getElementById("btn-clear-myorder").addEventListener("click", () => {
+  if (!hasMyOrderData()) return;
+  if (!window.confirm("確定清除全部 MyOrder？")) return;
   resetMyOrder(false);
   saveMyOrder();
   authFetch("/api/myorder", { method: "DELETE" }).catch(() => {});
@@ -3091,13 +3561,19 @@ document.getElementById("btn-clear-picks").addEventListener("click", () => {
   removeSelectedFlights();
   savePicks();
   saveMyOrder();
-  pushServerMyOrder();
+  persistPrunedMyOrder();
   render();
 });
 
 document.querySelectorAll("[data-escort-act]").forEach(el => {
   el.addEventListener("click", () => {
-    onEscortAction(el.getAttribute("data-escort-act"), el.getAttribute("data-dir"));
+    if (document.activeElement === el) el.blur();
+    pinView();
+    try {
+      onEscortAction(el.getAttribute("data-escort-act"), el.getAttribute("data-dir"));
+    } finally {
+      unpinView();
+    }
   });
 });
 const CF_BOARD = "https://hkg-flight-board-55m.pages.dev";
@@ -3125,15 +3601,15 @@ function selectedDirFlights(dir) {
   const out = [];
   const seen = new Set();
   ROWS.filter(r => r && r.dir === dir && selected.has(rowKey(r))).sort(rowSort).forEach(r => {
-    const flight = String(r.flight || "").replace(/\s+/g, "").toUpperCase();
+    const flight = orderFlightBase(r) || String(r.flight || "").replace(/\s+/g, "").toUpperCase();
     if (!flight) return;
-    const ymd = dutyYmd(r);
+    const ymd = orderSchedYmd(r) || dutyYmd(r);
     const key = (ymd || "") + "|" + dir + "|" + flight;
     if (seen.has(key)) return;
     seen.add(key);
     const standRaw = primaryStand(r.st);
     const stand = (standRaw && standRaw !== "—" && standRaw !== "-") ? standRaw : "";
-    out.push({ flight, ymd, dir, reg: lastTwoLetters(r.reg), stand });
+    out.push({ flight, ymd, schedYmd: ymd, dir, reg: lastTwoLetters(r.reg), stand });
   });
   return out;
 }
@@ -3191,7 +3667,12 @@ function escortSig(action, flights) {
   return action + ":" + flights.map(f => (f.ymd || "") + "|" + (f.dir || "") + "|" + f.flight).join(",");
 }
 function setEscortButtonsDisabled(on) {
-  document.querySelectorAll("[data-escort-act]").forEach(el => { el.disabled = !!on; });
+  withPinnedView(() => {
+    document.querySelectorAll("[data-escort-act]").forEach(el => {
+      blurIfDisabling(el, on);
+      el.disabled = !!on;
+    });
+  });
 }
 const escortLocks = new Set();
 function lockActionOf(action) {
@@ -3237,18 +3718,15 @@ function unlockedDirFlights(action, dir) {
   return all.filter(f => !flightIsLocked(f, action));
 }
 function syncEscortButtons() {
-  document.querySelectorAll("[data-escort-act]").forEach(el => {
-    if (doneSending) {
-      el.disabled = true;
-      return;
-    }
-    const action = el.getAttribute("data-escort-act");
-    const dir = el.getAttribute("data-dir");
-    if (action === "done") {
-      el.disabled = false;
-      return;
-    }
-    el.disabled = !unlockedDirFlights(action, dir).length;
+  withPinnedView(() => {
+    document.querySelectorAll("[data-escort-act]").forEach(el => {
+      let off = false;
+      if (doneSending) off = true;
+      else if (el.getAttribute("data-escort-act") === "done") off = false;
+      else off = !unlockedDirFlights(el.getAttribute("data-escort-act"), el.getAttribute("data-dir")).length;
+      blurIfDisabling(el, off);
+      el.disabled = off;
+    });
   });
 }
 async function waitDoneJob(id) {
@@ -3349,7 +3827,7 @@ async function onEscortAction(action, dir) {
 
 
 
-const EVS = ["989", "987", "985", "981", "978", "977"];
+const EVS = ["989", "988", "987", "985", "981", "978", "977"];
 const KEYS = ["1", "2", "3", "4", "5", "NA"];
 let evHeld = "";
 let keyHeld = "";
@@ -3423,8 +3901,10 @@ async function pullEvKey() {
 async function confirmEvKey() {
   const v = evkeyReady();
   if (!v || evkeyBusy || doneSending) return;
+  const evBtn = document.getElementById("btn-confirm");
+  if (evBtn && document.activeElement === evBtn) evBtn.blur();
   evkeyBusy = true;
-  evkeyReady();
+  withPinnedView(() => { evkeyReady(); });
   showDoneToast("正在覆去 Escort…");
   let jobId = null;
   try {
@@ -3441,11 +3921,11 @@ async function confirmEvKey() {
   } catch (e) {
     showDoneToast((e && e.message) || "發出失敗", true);
     evkeyBusy = false;
-    evkeyReady();
+    withPinnedView(() => { evkeyReady(); });
     return;
   }
   evkeyBusy = false;
-  evkeyReady();
+  withPinnedView(() => { evkeyReady(); });
   if (!jobId) return;
   try {
     const result = await waitDoneJob(jobId);
@@ -3463,11 +3943,12 @@ document.getElementById("mykey").addEventListener("change", evkeyReady);
 document.getElementById("btn-confirm").addEventListener("click", () => { confirmEvKey(); });
 
 async function authFetch(url, opts) {
+  const wasAuthed = isAuthed();
   const res = await fetch(url, { credentials: "same-origin", ...opts });
   let data = null;
   try { data = await res.json(); } catch {}
   const path = String(url || "");
-  if (res.status === 401 && isAuthed() && !/\/api\/auth\/login(?:\?|$)/.test(path)) {
+  if (res.status === 401 && wasAuthed && isAuthed() && !/\/api\/auth\/login(?:\?|$)/.test(path)) {
     onAuthExpired();
   }
   return { res, data };
@@ -3682,113 +4163,15 @@ async function bootAuth() {
     recordOpen();
     return;
   }
+  if (isAuthed()) return;
   if (res.status === 401) {
     try { await authFetch("/api/auth/logout", { method: "POST" }); } catch {}
   }
   showLogin("");
 }
 
-
 bootAuth();
-</script>
 
-<script>
-(function initEsuExport() {
-  function setup() {
-    // --- ESU Excel Export & Escort Action Timestamps ---
-    const ESCORT_TS_STORE = "hkg_fb_escort_ts_v1";
-    let escortTimestamps = {};
-    try { escortTimestamps = JSON.parse(localStorage.getItem(ESCORT_TS_STORE) || "{}"); } catch (e) {}
-    const fmtHkHm = d => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", hour: "2-digit", minute: "2-digit", hour12: false }).format(d || new Date());
-    const recordTs = (act, flts, iso) => {
-      const hm = fmtHkHm(iso ? new Date(iso) : new Date());
-      (flts || []).forEach(f => {
-        const y = typeof orderYmd === "function" ? (orderYmd(f.ymd || f.date) || (typeof hkYmd === "function" ? hkYmd(0) : "")) : (f.ymd || f.date || "");
-        const fk = typeof flightKey === "function" ? flightKey(f.flight) : String(f.flight || "").replace(/\s+/g, "").toUpperCase();
-        const k = y + "|" + (f.dir || "") + "|" + fk;
-        if (f.flight && f.dir) { (escortTimestamps[k] = escortTimestamps[k] || {})[act] = escortTimestamps[k][act] || hm; }
-      });
-      try { localStorage.setItem(ESCORT_TS_STORE, JSON.stringify(escortTimestamps)); } catch (e) {}
-    };
-    const getTs = (r, act) => {
-      if (!r) return "";
-      const y = ((r.ymd || r.opYmd) || (typeof orderYmd === "function" && orderYmd(r.date)) || (typeof dutyYmd === "function" && dutyYmd(r)) || "");
-      const fk = typeof flightKey === "function" ? flightKey(r.flight) : String(r.flight || "").replace(/\s+/g, "").toUpperCase();
-      return (escortTimestamps[y + "|" + r.dir + "|" + fk] || {})[act] || "";
-    };
-
-    if (typeof submitEscortSend === "function" && !submitEscortSend._esuWrapped) {
-      const _origSend = submitEscortSend;
-      submitEscortSend = async function(act, flts) {
-        recordTs(act, flts);
-        return _origSend.apply(this, arguments);
-      };
-      submitEscortSend._esuWrapped = true;
-    }
-
-    const tCell = s => {
-      const hm = typeof parseHms === "function" ? parseHms(s) : null;
-      return hm ? { v: (hm.h * 60 + hm.m) / 1440, t: "n", z: "hh:mm" } : { v: "N/A", t: "s" };
-    };
-    const vNA = v => (!v || v === "—" || v === "-") ? "N/A" : String(v).trim();
-
-    const btn = document.getElementById("btn-export-esu");
-    if (!btn || btn.dataset.esuBound) return;
-    btn.dataset.esuBound = "1";
-
-    btn.addEventListener("click", () => {
-      if (typeof XLSX === "undefined") {
-        if (typeof showDoneToast === "function") showDoneToast("Excel 元件載入中，請稍後再試。", true);
-        return;
-      }
-      const vis = (typeof ROWS !== "undefined" ? ROWS : []).filter(r => typeof pass === "function" ? pass(r) : true).sort(typeof rowSort === "function" ? rowSort : undefined);
-      const arrs = vis.filter(r => r.dir === "arr"), deps = vis.filter(r => r.dir === "dep"), used = new Set(), pairs = [];
-      arrs.forEach(a => {
-        let idx = deps.findIndex((d, i) => !used.has(i) && flightKey(d.flight) === flightKey(a.flight));
-        if (idx < 0 && primaryStand(a.st)) idx = deps.findIndex((d, i) => !used.has(i) && primaryStand(d.st) === primaryStand(a.st));
-        if (idx >= 0) { used.add(idx); pairs.push({ arr: a, dep: deps[idx] }); } else pairs.push({ arr: a, dep: null });
-      });
-      deps.forEach((d, i) => { if (!used.has(i)) pairs.push({ arr: null, dep: d }); });
-      if (!pairs.length) {
-        if (typeof showDoneToast === "function") showDoneToast("而家畫面暫時冇航班可以匯出。", true);
-        return;
-      }
-
-      const ymd = (typeof orderYmd === "function" && orderYmd(state.date)) || (typeof hkYmd === "function" ? hkYmd(0) : "");
-      const staff = (document.getElementById("user-label")?.textContent || "").replace(/^職員\s*/, "").trim();
-      const cols = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W"];
-      const hdrs = ["IMPORT FLT","EXPORT FLT","VAL receipt","STA / STD","ETA / ETD","ATA / ATD","BAY#","Expected Time arrived at VCC","Actual Time arrived at VCC","Standard Time of B/U completed","Actual Time of B/U completed","Standard Time Left VCC","Actual time Left VCC","Standard Handover Time at Parking Bay","Actual Handover Time at Parking Bay","Handling Staff","Loading","Standard Arrival to Bay","Actual Time of Arrival to Bay","Handover Time (IMP)","IMP Bay Start Time","Actual Finish Time","Remark / Reason"];
-      const ws = { "!ref": "A1:W" + (pairs.length + 1) };
-      hdrs.forEach((h, i) => ws[cols[i] + "1"] = { v: h, t: "s" });
-
-      pairs.forEach(({ arr, dep }, i) => {
-        const r = i + 2, fFormula = m => dep ? { t: "n", f: `IF($B${r}="","N/A",IF(ISNUMBER(E${r}),E${r}-(${m}/1440),"N/A"))`, z: "hh:mm" } : { v: "N/A", t: "s" };
-        const impBayStart = arr ? (getTs(arr, "vcc") || getTs(arr, "go_vcc") || getTs(arr, "go") || "") : "";
-        const vals = [
-          { v: arr ? arr.flight : "", t: "s" }, { v: dep ? dep.flight : "", t: "s" }, { v: "N/A", t: "s" },
-          tCell(dep ? dep.std : arr.std), tCell(dep ? (dep.etd || dep.std) : (arr.etd || arr.std)), tCell(dep ? dep.atd : arr.atd),
-          { v: vNA(primaryStand((dep && dep.st) || (arr && arr.st))), t: "s" }, { v: "N/A", t: "s" }, tCell(arr ? getTs(arr, "go_vcc") : ""),
-          fFormula(75), { v: "N/A", t: "s" }, fFormula(45), tCell(dep ? getTs(dep, "go") : ""), fFormula(30), tCell(dep ? getTs(dep, "done") : ""),
-          { v: staff || "N/A", t: "s" }, { v: vNA(((dep && orderInfoOf(dep)) || (arr && orderInfoOf(arr)) || "").replace(/\n+/g, " / ")), t: "s" },
-          tCell(arr ? arr.std : ""), tCell(arr ? getTs(arr, "sby") : ""), tCell(arr ? (getTs(arr, "signed") || getTs(arr, "no_sup")) : ""),
-          tCell(impBayStart), tCell((arr && getTs(arr, "done")) || (dep && getTs(dep, "done")) || ""), { v: "N/A", t: "s" }
-        ];
-        vals.forEach((cell, c) => ws[cols[c] + r] = cell);
-      });
-
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, "ESU_" + ymd);
-      XLSX.writeFile(wb, `ESU_Control_Sheet_${ymd}.xlsx`);
-    });
-  }
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", setup);
-  } else {
-    setup();
-  }
-  window.addEventListener("load", setup);
-})();
 </script>
 </body>
 </html>
