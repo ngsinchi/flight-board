@@ -401,6 +401,18 @@ function formatRows(rows) {
   });
 }
 
+/** Keep a writer receipt already stored. A new ordered_at on the incoming flight wins. */
+export function carryOrderedAt(prevFlights, nextFlights) {
+  const prev = Array.isArray(prevFlights) ? prevFlights : [];
+  return (nextFlights || []).map((f) => {
+    if (!f || f.ordered_at) return f;
+    const fl = flightKey(f.flight);
+    const hit = prev.find((p) => p && flightKey(p.flight) === fl && p.ordered_at);
+    if (!hit) return f;
+    return { ...f, ordered_at: hit.ordered_at };
+  });
+}
+
 export function keepExistingInfo(prevFlights, nextFlights) {
   const prev = Array.isArray(prevFlights) ? prevFlights : [];
   return (nextFlights || []).map((f) => {
@@ -448,6 +460,7 @@ async function upsertOrder(db, staffId, ymd, { flights, misc, keepInfo, mergeMis
     if (protectExisting) incoming = resolveSessionFlights(prevFlights, flights);
     else if (mergeWriter) incoming = mergeFlights(prevFlights, flights);
     nextFlights = keepInfo ? keepExistingInfo(prevFlights, incoming) : incoming;
+    nextFlights = carryOrderedAt(prevFlights, nextFlights);
   }
   if (dropFlights && dropFlights.length) {
     nextFlights = dropFlightsFromList(nextFlights, dropFlights, ymd);
@@ -485,8 +498,9 @@ async function loadOfficialActualIndex(db, extraYmds) {
 
 /**
  * Persist auto-expiry on the server: drop flights 24h after official ATA/ATD
- * (excel_feed ata is already At gate / Dep only), or after scheduled ymd+2
- * if no official actual. Delete empty leftover rows for ymd < today.
+ * (excel_feed ata is already At gate / Dep only). With no official actual, keep
+ * today and tomorrow, and a yesterday flight whose writer receipt is today.
+ * Delete empty leftover rows for ymd < today.
  * When staffId is omitted, prune every staff so all devices see the same result.
  */
 async function pruneStoredOrders(db, { staffId = null, ymd = null, nowMs = Date.now(), todayYmd = feedYmd(0) } = {}) {
@@ -588,7 +602,7 @@ export async function onRequestPut(context) {
   const hasMisc = Object.prototype.hasOwnProperty.call(body, "misc");
   const hasDrop = Object.prototype.hasOwnProperty.call(body, "drop");
   if (!hasFlights && !hasMisc && !hasDrop) return json({ error: "航班名單不正確" }, 400);
-  const flights = hasFlights ? cleanFlights(body.flights) : undefined;
+  let flights = hasFlights ? cleanFlights(body.flights) : undefined;
   if (hasFlights && !flights) return json({ error: "航班名單不正確" }, 400);
   const dropFlights = hasDrop ? cleanFlights(body.drop) : undefined;
   if (hasDrop && !dropFlights) return json({ error: "航班名單不正確" }, 400);
@@ -625,6 +639,10 @@ export async function onRequestPut(context) {
       updated_at: (row && row.updated_at) || new Date().toISOString(),
       removed: true,
     });
+  }
+  if (asWriter && flights && flights.length) {
+    const stampedAt = new Date().toISOString();
+    flights = flights.map((f) => ({ ...f, ordered_at: stampedAt }));
   }
   const replace = body.replace === true;
   const mergeWriter = asWriter && body.merge === true && !replace;

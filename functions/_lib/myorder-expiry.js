@@ -2,7 +2,10 @@
  * MyOrder flight auto-expiry.
  * Done still removes immediately (handled elsewhere).
  * Also expire 24 hours after official ATA/ATD (HKIA At gate / Dep).
- * If no official actual is available, expire only when HK today >= scheduled ymd+2.
+ * With no official actual, keep Hong Kong today and tomorrow.
+ * A writer order received today for yesterday's flight (delayed arrival) stays.
+ * A yesterday order with no receipt today is stale and drops.
+ * Dates after tomorrow still wait until HK today >= scheduled ymd+2.
  * Never treat MyOrder `time` as ATA/ATD.
  */
 
@@ -159,9 +162,16 @@ export function lookupOfficialActual(index, flight, schedYmd, dir) {
   return uniq[0];
 }
 
+export function orderedAtIsHkDay(orderedAt, todayYmd) {
+  const t = Date.parse(orderedAt || "");
+  if (!Number.isFinite(t) || !todayYmd) return false;
+  return hkYmdAt(t) === todayYmd;
+}
+
 /**
  * official: { ata, feedYmd } | null
  * todayYmd: Hong Kong calendar date at nowMs
+ * flightRec.ordered_at: writer receipt ISO, when a WhatsApp order included this flight today
  */
 export function shouldExpireMyOrderFlight(flightRec, official, nowMs, todayYmd) {
   const ymd = String((flightRec && (flightRec.ymd || flightRec.date)) || "");
@@ -170,6 +180,9 @@ export function shouldExpireMyOrderFlight(flightRec, official, nowMs, todayYmd) 
     if (at != null) return nowMs >= at + EXPIRE_AFTER_MS;
   }
   if (!ymd || !todayYmd) return false;
+  if (ymd === todayYmd || ymd === shiftYmd(todayYmd, 1)) return false;
+  if (ymd === shiftYmd(todayYmd, -1) && orderedAtIsHkDay(flightRec && flightRec.ordered_at, todayYmd)) return false;
+  if (ymd < todayYmd) return true;
   return todayYmd >= shiftYmd(ymd, 2);
 }
 

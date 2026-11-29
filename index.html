@@ -569,6 +569,7 @@ let myOrder = new Set();
 let myOrderTimes = new Map();
 let myOrderInfo = new Map();
 let myOrderMisc = new Map();
+let myOrderOrderedAt = new Map();
 function orderYmd(date) {
   if (date === "today") return hkYmd(0);
   if (date === "tomorrow") return hkYmd(1);
@@ -660,6 +661,13 @@ function loadMyOrder() {
       if (ymd && arr.length) misc.set(ymd, arr);
     });
     myOrderMisc = misc;
+    const ordered = new Map();
+    const rawAt = (!Array.isArray(o) && o.orderedAt && typeof o.orderedAt === "object") ? o.orderedAt : {};
+    Object.keys(rawAt).forEach(k => {
+      const t = Date.parse(rawAt[k] || "");
+      if (Number.isFinite(t)) ordered.set(k, new Date(t).toISOString());
+    });
+    myOrderOrderedAt = ordered;
     if (!Array.isArray(o) && o.on && (myOrder.size || hasMiscItems())) setMyOrderView(true);
   } catch (e) {}
 }
@@ -671,8 +679,10 @@ function saveMyOrder() {
     myOrderInfo.forEach((v, k) => { infos[k] = v; });
     const misc = {};
     myOrderMisc.forEach((v, k) => { misc[k] = v; });
+    const orderedAt = {};
+    myOrderOrderedAt.forEach((v, k) => { orderedAt[k] = v; });
     localStorage.setItem(MYORDER_STORE, JSON.stringify({
-      flights: [...myOrder], times, infos, misc, on: !!state.myOrderOn
+      flights: [...myOrder], times, infos, misc, orderedAt, on: !!state.myOrderOn
     }));
   } catch (e) {}
 }
@@ -681,6 +691,7 @@ function resetMyOrder(keepOn) {
   myOrderTimes = new Map();
   myOrderInfo = new Map();
   myOrderMisc = new Map();
+  myOrderOrderedAt = new Map();
   if (!keepOn) setMyOrderView(false);
 }
 function applyServerOrders(orders) {
@@ -688,6 +699,7 @@ function applyServerOrders(orders) {
   const times = new Map();
   const infos = new Map();
   const miscMap = new Map();
+  const ordered = new Map();
   (orders || []).forEach(ord => {
     const ymd = orderYmd(ord && ord.ymd);
     if (!ymd) return;
@@ -697,10 +709,16 @@ function applyServerOrders(orders) {
       const dir = normOrderDir(item && item.dir);
       const tm = normOrderTime(item.time);
       const info = String(item.info || "").trim();
+      const atMs = Date.parse(item && item.ordered_at || "");
+      const at = Number.isFinite(atMs) ? new Date(atMs).toISOString() : "";
+      const loose = ymd + "||" + fl;
       if (dir) next.add(ymd + "|" + dir + "|" + fl);
-      else next.add(ymd + "||" + fl);
+      else next.add(loose);
+      if (at) {
+        ordered.set(loose, at);
+        if (dir) ordered.set(ymd + "|" + dir + "|" + fl, at);
+      }
       if (tm) {
-        const loose = ymd + "||" + fl;
         if (!times.has(loose)) times.set(loose, new Set());
         times.get(loose).add(tm);
       }
@@ -716,6 +734,7 @@ function applyServerOrders(orders) {
   myOrderTimes = times;
   myOrderInfo = infos;
   myOrderMisc = miscMap;
+  myOrderOrderedAt = ordered;
   if (hasMyOrderData()) setMyOrderView(true);
   saveMyOrder();
 }
@@ -853,7 +872,13 @@ function hasMiscItems() {
   return false;
 }
 function hasMyOrderData() {
-  return myOrder.size > 0 || hasMiscItems();
+  if (hasMiscItems()) return true;
+  const now = hkNow().getTime();
+  for (const k of myOrder) {
+    const r = rowForStoredOrderKey(k);
+    if (r && !shouldDropMyOrderFlight(r, now)) return true;
+  }
+  return false;
 }
 function miscItemsForDate(ymd) {
   return visibleMiscItems((ymd && myOrderMisc.get(ymd)) || []).map(miscItemText);
@@ -957,10 +982,34 @@ function officialMyOrderActualMs(r, now) {
   const at = actualStamp(r.atd, r, now);
   return at ? at.getTime() : null;
 }
+function orderReceiptIso(r) {
+  if (!r) return "";
+  const direct = Date.parse(r.ordered_at || "");
+  if (Number.isFinite(direct)) return new Date(direct).toISOString();
+  const d = normOrderDir(r.dir);
+  for (const ymd of myOrderYmds(r)) {
+    for (const fl of myOrderFlightKeys(r)) {
+      const keys = [ymd + "||" + fl];
+      if (d) keys.push(ymd + "|" + d + "|" + fl);
+      keys.push(ymd + "|A|" + fl, ymd + "|D|" + fl, ymd + "|arr|" + fl, ymd + "|dep|" + fl);
+      for (const k of keys) {
+        const at = myOrderOrderedAt.get(k);
+        if (at) return at;
+      }
+    }
+  }
+  return "";
+}
+function receiptIsHkToday(r, now) {
+  const iso = orderReceiptIso(r);
+  const t = Date.parse(iso || "");
+  if (!Number.isFinite(t)) return false;
+  return hkYmdAt(t) === hkYmdAt(now);
+}
 function shouldDropMyOrderFlight(r, now) {
   if (!r) return false;
   // 撳 Done 即時拎走；否則官方 ATA/ATD（At gate / Dep）加 24 小時先拎走。
-  // 冇官方實際就等到原定日之後再過完整一日（今日日期 ≥ 原定日+2）。
+  // 冇官方實際就只留香港今日同聽日。昨日航班要有今日 WhatsApp 寫入先留。
   // 唔好用 MyOrder 寫入／預定時間當 ATA/ATD。雜項過期唔行呢條。
   if (hiddenByDone(r)) return true;
   const officialMs = officialMyOrderActualMs(r, now);
@@ -968,7 +1017,39 @@ function shouldDropMyOrderFlight(r, now) {
   const ymd = orderSchedYmd(r);
   const today = hkYmdAt(now);
   if (!ymd || !today) return false;
+  if (ymd === today || ymd === shiftYmd(today, 1)) return false;
+  if (ymd === shiftYmd(today, -1) && receiptIsHkToday(r, now)) return false;
+  if (ymd < today) return true;
   return today >= shiftYmd(ymd, 2);
+}
+function rowForStoredOrderKey(k) {
+  const parts = String(k).split("|");
+  if (parts.length < 3) return null;
+  const ymd = parts[0];
+  const dirRaw = parts[1];
+  const fl = parts.slice(2).join("|");
+  const base = flightKeyBase(fl) || flightKey(fl);
+  const wantDir = normOrderDir(dirRaw);
+  const hit = (ROWS || []).find(r => {
+    if (!r || orderSchedYmd(r) !== ymd || orderFlightBase(r) !== base) return false;
+    const rd = normOrderDir(r.dir);
+    return !wantDir || !rd || rd === wantDir;
+  });
+  if (hit) return hit;
+  const dir = wantDir === "A" ? "arr" : wantDir === "D" ? "dep" : "";
+  return {
+    ymd: ymd, schedYmd: ymd, date: ymd, dir: dir, flight: fl,
+    std: "", etd: "", atd: "", status: "",
+    ordered_at: myOrderOrderedAt.get(k) || myOrderOrderedAt.get(ymd + "||" + (flightKey(fl) || fl)) || ""
+  };
+}
+function clientMayPersistDrop(r, now) {
+  if (!r) return false;
+  if (hiddenByDone(r)) return true;
+  const officialMs = officialMyOrderActualMs(r, now);
+  if (officialMs != null) return now >= officialMs + 24 * 60 * 60 * 1000;
+  if (!orderReceiptIso(r)) return false;
+  return shouldDropMyOrderFlight(r, now);
 }
 
 let persistPruneTimer = 0;
@@ -1028,7 +1109,7 @@ function pruneExpiredMyOrder() {
   const changedDays = new Set();
   const drop = [];
   (ROWS || []).forEach(r => {
-    if (!myOrderHas(r) || !shouldDropMyOrderFlight(r, now)) return;
+    if (!myOrderHas(r) || !clientMayPersistDrop(r, now)) return;
     drop.push({
       ymd: orderSchedYmd(r),
       schedYmd: orderSchedYmd(r),
@@ -1726,10 +1807,11 @@ function scheduleRender() {
 function render() {
   pinView();
   try {
+  const dateTabOpts = activeDateTabs();
   const sig = filtersSig();
   if (sig !== lastFilterSig) {
     lastFilterSig = sig;
-    renderSeg("f-date", "date", dateTabs());
+    renderSeg("f-date", "date", dateTabOpts);
     renderSeg("f-dir", "dir", [["arr","入口"],["dep","離港"]]);
     renderAirlineSeg();
     renderSeg("f-kind", "kind", [["pax","客機"],["cargo","貨機"]]);
@@ -2046,11 +2128,18 @@ function dateTabLabel(df) {
 function dateTabs() {
   const tabs = [];
   const yest = hkYmd(-1);
-  const keepYest = !!(state.myOrderOn && hasMyOrderData() && (
-    [...myOrder].some(k => String(k).startsWith(yest + "|")) || myOrderMisc.has(yest)
+  const now = hkNow().getTime();
+  const keepYest = !!(state.myOrderOn && (
+    [...myOrder].some(k => String(k).startsWith(yest + "|") && !shouldDropMyOrderFlight(rowForStoredOrderKey(k), now))
+    || myOrderMisc.has(yest)
   ));
   if (keepYest) tabs.push([yest, dateTabLabel(yest)]);
   tabs.push(["today", dateTabLabel("today")], ["tomorrow", dateTabLabel("tomorrow")]);
+  return tabs;
+}
+function activeDateTabs() {
+  const tabs = dateTabs();
+  if (state.date !== "all" && !tabs.some(t => t[0] === state.date)) state.date = "today";
   return tabs;
 }
 loadMyOrder();

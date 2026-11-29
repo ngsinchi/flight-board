@@ -206,8 +206,14 @@ function shiftYmd(ymd, days) {
   d.setTime(d.getTime() + (days || 0) * 86400000);
   return hkYmdAt(d.getTime());
 }
+function receiptIsHkToday(r, now) {
+  const t = Date.parse((r && r.ordered_at) || "");
+  if (!Number.isFinite(t)) return false;
+  return hkYmdAt(t) === hkYmdAt(now);
+}
 function shouldDrop(times, r, now, doneHidden) {
-  // Mirror index.html: Done, or official ATA/ATD+24h, or no-actual ymd+2.
+  // Mirror index.html: Done, official ATA/ATD+24h, else today/tomorrow,
+  // or yesterday only when the writer receipt is Hong Kong today.
   if (!r) return false;
   if (doneHidden) return true;
   const officialMs = officialMyOrderActualMs(r, now);
@@ -215,6 +221,9 @@ function shouldDrop(times, r, now, doneHidden) {
   const ymd = orderSchedYmd(r);
   const today = hkYmdAt(now);
   if (!ymd || !today) return false;
+  if (ymd === today || ymd === shiftYmd(today, 1)) return false;
+  if (ymd === shiftYmd(today, -1) && receiptIsHkToday(r, now)) return false;
+  if (ymd < today) return true;
   return today >= shiftYmd(ymd, 2);
 }
 function pruneFlightDrops(rows, set, times, now, doneHidden) {
@@ -251,7 +260,7 @@ assert.equal(myOrderHas(written, {
 const oldHas = written.has("2026-11-27|A|CX702D") || written.has("2026-11-27||CX702D");
 assert.equal(oldHas, false, "document the pre-fix miss");
 
-// 4) 撳 Done 即時拎走。預定／寫入時間到、未到官方 ATA/ATD+24h 或未到 ymd+2，都唔拎走。
+// 4) 撳 Done 即時拎走。同日預定時間過咗都唔拎走。原定日已經係昨日、又冇今日寫入，就拎走。
 const times = new Map([["2026-11-26||CX702", new Set(["00:25"])]]);
 const at2311 = d("2026-11-26T23:51:00+08:00").getTime();
 const at0025 = d("2026-11-27T00:25:00+08:00").getTime();
@@ -262,16 +271,20 @@ const writtenOnly = { dir: "arr", flight: "CX702", ymd: "2026-11-26", schedYmd: 
 const dep = { dir: "dep", flight: "CX524", ymd: "2026-11-27", schedYmd: "2026-11-27", std: "01:25" };
 const depTimes = new Map([["2026-11-27||CX524", new Set(["01:25"])]]);
 
-assert.equal(shouldDrop(times, delayed, at0025, false), false, "time reached, not 撳 Done, must not 拎走");
-assert.equal(shouldDrop(times, delayed, at0026, false), false, "past written 00:25, not 撳 Done, must not 拎走");
-assert.equal(shouldDrop(times, delayed, midMorning, false), false, "hours after time, not 撳 Done, must not 拎走");
+assert.equal(shouldDrop(times, delayed, at2311, false), false, "same scheduled day, time not reached, must not 拎走");
+assert.equal(shouldDrop(times, delayed, at0025, false), true, "scheduled day is already yesterday, no receipt today");
+assert.equal(shouldDrop(times, delayed, at0026, false), true, "past midnight on a yesterday order, no receipt today");
+assert.equal(shouldDrop(times, delayed, midMorning, false), true, "yesterday order is still gone later that morning");
 assert.equal(shouldDrop(times, delayed, at0026, true), true, "撳咗 Done 先拎走");
-assert.deepEqual(pruneFlightDrops([delayed], written, times, at0026, false), [], "open board / persistPrune at past time must not drop");
+const sentAfterMidnight = { ...delayed, ordered_at: "2026-11-26T16:30:00.000Z" };
+assert.equal(shouldDrop(times, sentAfterMidnight, at0026, false), false, "WhatsApp order sent today keeps the delayed arrival");
+assert.equal(shouldDrop(times, sentAfterMidnight, midMorning, false), false, "that receipt still keeps it later the same morning");
+assert.deepEqual(pruneFlightDrops([delayed], written, times, at0026, false), ["CX702"], "stale yesterday order is a persist drop");
 assert.deepEqual(pruneFlightDrops([delayed], written, times, at0026, true), ["CX702"]);
 
 assert.equal(orderSchedStamp(times, delayed, at2311).toISOString(), d("2026-11-27T00:25:00+08:00").toISOString());
-assert.equal(shouldDrop(times, delayed, afterMidnight, false), false, "00:03 must not 拎走 delayed CX702");
-assert.equal(shouldDrop(times, writtenOnly, afterMidnight, false), false);
+assert.equal(shouldDrop(times, delayed, afterMidnight, false), true, "00:03 drops a yesterday order with no receipt today");
+assert.equal(shouldDrop(times, writtenOnly, afterMidnight, false), true);
 assert.equal(orderSchedStamp(times, writtenOnly, afterMidnight).toISOString(), d("2026-11-27T00:25:00+08:00").toISOString());
 assert.equal(shouldDrop(depTimes, dep, midMorning, false), false, "past STD, not 撳 Done, must not 拎走");
 assert.equal(shouldDrop(depTimes, { ...dep, atd: "01:27", status: "Dep" }, at2311, false), false);
@@ -280,10 +293,21 @@ const officialDep = { ...dep, atd: "01:27", status: "Dep" };
 assert.equal(shouldDrop(depTimes, officialDep, d("2026-11-27T01:37:00+08:00").getTime(), false), false, "official ATD + 10m must not clear");
 assert.equal(shouldDrop(depTimes, officialDep, d("2026-11-28T01:27:00+08:00").getTime(), false), true, "official ATD + 24h clears");
 const noActualOld = { dir: "arr", flight: "MU725", ymd: "2026-11-26", schedYmd: "2026-11-26", std: "00:10" };
-assert.equal(shouldDrop(times, noActualOld, d("2026-11-27T10:00:00+08:00").getTime(), false), false, "no official actual: yesterday leftover stays");
-assert.equal(shouldDrop(times, noActualOld, d("2026-11-28T00:00:00+08:00").getTime(), false), true, "no official actual: ymd+2 clears");
-const landed = { dir: "arr", flight: "CX702", ymd: "2026-11-26", schedYmd: "2026-11-26", atd: "23:40", status: "Landed" };
+assert.equal(shouldDrop(times, noActualOld, d("2026-11-27T10:00:00+08:00").getTime(), false), true, "no official actual: stale yesterday drops");
+assert.equal(shouldDrop(times, noActualOld, d("2026-11-28T00:00:00+08:00").getTime(), false), true, "no official actual: older than yesterday drops");
+const cx663 = { dir: "dep", flight: "CX663", ymd: "2026-11-28", schedYmd: "2026-11-28" };
+assert.equal(shouldDrop(times, cx663, d("2026-11-29T12:47:55+08:00").getTime(), false), true, "CX663 28Nov is gone on 29Nov");
+assert.equal(shouldDrop(times, { dir: "arr", flight: "CX140", ymd: "2026-11-29", schedYmd: "2026-11-29" }, d("2026-11-29T12:47:55+08:00").getTime(), false), false, "today stays");
+assert.equal(shouldDrop(times, { dir: "arr", flight: "CX714", ymd: "2026-11-30", schedYmd: "2026-11-30" }, d("2026-11-29T12:47:55+08:00").getTime(), false), false, "tomorrow stays");
+const delayedArrival = { dir: "arr", flight: "CX702", ymd: "2026-11-28", schedYmd: "2026-11-28", ordered_at: "2026-11-29T04:00:00.000Z" };
+assert.equal(shouldDrop(times, delayedArrival, d("2026-11-29T12:47:55+08:00").getTime(), false), false, "order sent today for yesterday flight stays");
+assert.equal(shouldDrop(times, delayedArrival, d("2026-11-29T12:47:55+08:00").getTime(), true), true, "Done still drops a delayed arrival");
+const delayedOfficial = { ...delayedArrival, atd: "00:10", status: "At gate" };
+assert.equal(shouldDrop(times, delayedOfficial, d("2026-11-28T12:00:00+08:00").getTime(), false), false, "inside official ATA+24h");
+assert.equal(shouldDrop(times, delayedOfficial, d("2026-11-29T00:10:00+08:00").getTime(), false), true, "official ATA+24h still clears a delayed arrival");
+const landed = { dir: "arr", flight: "CX702", ymd: "2026-11-26", schedYmd: "2026-11-26", atd: "23:40", status: "Landed", ordered_at: "2026-11-27T02:00:00.000Z" };
 assert.equal(shouldDrop(times, landed, d("2026-11-27T23:50:00+08:00").getTime(), false), false, "Landed is not official ATA");
+assert.equal(shouldDrop(times, { ...landed, status: "At gate" }, d("2026-11-27T23:50:00+08:00").getTime(), false), true, "At gate + 24h still drops a delayed arrival");
 
 // 5) Empty local days must not DELETE every staff day; the clear button still may.
 assert.equal(pushServerDeletesAllDays(0), false, "empty days path must not clear all days");
@@ -297,6 +321,11 @@ const dropBody = html.split("function shouldDropMyOrderFlight")[1].split("let pe
 assert.match(dropBody, /hiddenByDone\(r\)\) return true/);
 assert.match(dropBody, /officialMyOrderActualMs/);
 assert.match(dropBody, /shiftYmd\(ymd, 2\)/);
+assert.match(dropBody, /receiptIsHkToday/);
+assert.match(dropBody, /shiftYmd\(today, -1\)/);
+assert.match(dropBody, /ymd < today/);
+const tabBody = html.split("function dateTabs()")[1].split("loadMyOrder();")[0];
+assert.match(tabBody, /shouldDropMyOrderFlight/);
 assert.match(html, /function officialMyOrderActualMs/);
 assert.match(html, /Landed is not official arrival actual/);
 assert.equal(dropBody.includes("return hiddenByDone(r);"), false);

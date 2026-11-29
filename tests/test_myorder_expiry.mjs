@@ -42,19 +42,44 @@ function idx(rowsByYmd) {
   assert.equal(shouldExpireMyOrderFlight({ ymd: today, flight: "CX714", dir: "A" }, official, later, "2026-11-29"), true);
 }
 
-// No official actual: clear only when HK today >= ymd+2 (yesterday leftovers stay).
+// No official actual: keep today and tomorrow. A yesterday order with no receipt today is stale.
 {
-  assert.equal(shouldExpireMyOrderFlight({ ymd: yday, flight: "CX2074D", dir: "A" }, null, morning, today), false);
+  assert.equal(shouldExpireMyOrderFlight({ ymd: yday, flight: "CX2074D", dir: "A" }, null, morning, today), true);
   assert.equal(shouldExpireMyOrderFlight({ ymd: older, flight: "MU725", dir: "A" }, null, morning, today), true);
   assert.equal(shouldExpireMyOrderFlight({ ymd: "2026-11-25", flight: "CX505", dir: "A" }, null, morning, today), true);
 }
 
-// Do not guess from MyOrder `time` (often STA/STD).
+// 2026-11-29 12:47 HKT: CX663 / 28Nov with no new order today is gone. Today and tomorrow stay.
+{
+  const noon29 = Date.parse("2026-11-29T12:47:55+08:00");
+  assert.equal(shouldExpireMyOrderFlight({ ymd: "2026-11-28", flight: "CX663", dir: "D" }, null, noon29, "2026-11-29"), true);
+  assert.equal(shouldExpireMyOrderFlight({ ymd: "2026-11-29", flight: "CX140", dir: "A" }, null, noon29, "2026-11-29"), false);
+  assert.equal(shouldExpireMyOrderFlight({ ymd: "2026-11-30", flight: "CX714", dir: "A" }, null, noon29, "2026-11-29"), false);
+}
+
+// WhatsApp order received today for a yesterday delayed arrival stays. An older receipt does not.
+{
+  const noon29 = Date.parse("2026-11-29T12:47:55+08:00");
+  const fresh = { ymd: "2026-11-28", flight: "CX702", dir: "A", ordered_at: "2026-11-29T04:00:00.000Z" };
+  assert.equal(shouldExpireMyOrderFlight(fresh, null, noon29, "2026-11-29"), false);
+  const lateYesterday = { ...fresh, ordered_at: "2026-11-28T15:59:00.000Z" };
+  assert.equal(shouldExpireMyOrderFlight(lateYesterday, null, noon29, "2026-11-29"), true);
+  const olderFresh = { ymd: "2026-11-27", flight: "MU725", dir: "A", ordered_at: "2026-11-29T04:00:00.000Z" };
+  assert.equal(shouldExpireMyOrderFlight(olderFresh, null, noon29, "2026-11-29"), true, "receipt today does not keep a flight older than yesterday");
+}
+
+// Do not guess from MyOrder `time` (often STA/STD). Official ATA/ATD+24h still wins over a fresh receipt.
 {
   const rec = { ymd: yday, flight: "CX251", dir: "D", time: "23:00" };
-  assert.equal(shouldExpireMyOrderFlight(rec, null, morning, today), false);
+  assert.equal(shouldExpireMyOrderFlight(rec, null, morning, today), true, "time is not a receipt");
   const official = { ata: "23:45", feedYmd: yday };
   assert.equal(shouldExpireMyOrderFlight(rec, official, morning, today), false, "still inside 24h of official ATD, ignore MyOrder time");
+  const freshButLanded = {
+    ymd: yday, flight: "CX702", dir: "A", ordered_at: "2026-11-28T02:00:00.000Z",
+  };
+  const landedOfficial = { ata: "00:10", feedYmd: yday };
+  const after24h = officialActualMs(yday, "00:10") + EXPIRE_AFTER_MS;
+  assert.equal(shouldExpireMyOrderFlight(freshButLanded, landedOfficial, after24h, "2026-11-29"), true, "official ATA/ATD+24h still drops a delayed arrival");
 }
 
 // Delayed overnight: official actual lives on ymd+1 as flight+D.

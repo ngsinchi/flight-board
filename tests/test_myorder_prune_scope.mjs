@@ -2,18 +2,20 @@
 /**
  * GET must prune only the requested staff. All-staff expiry runs on the
  * scheduled sweep (POST /api/myorder {sweep:true} or the 00:30/06:30 worker).
- * Expiry rules themselves are unchanged. Does not touch production D1.
+ * Does not touch production D1.
  */
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import {
   onRequestGet,
   onRequestPost,
+  onRequestPut,
   pruneStoredOrders,
 } from "../functions/api/myorder.js";
 import { runAllStaffSweep } from "../myorder-sweep-worker/worker.js";
 import { feedYmd } from "../functions/_lib/flight-times.js";
-import { shiftYmd } from "../functions/_lib/myorder-expiry.js";
+import { shiftYmd, hkYmdAt } from "../functions/_lib/myorder-expiry.js";
+import { carryOrderedAt } from "../functions/api/myorder.js";
 
 const TEST_KEY = "test-prune-key-not-used-in-production";
 const STAFF_A = "1001111";
@@ -126,7 +128,7 @@ const keepYday = [{ flight: "CX300", dir: "A", time: "22:00" }];
   assert.equal(data.staff_id, STAFF_A);
   assert.equal(flightsOf(db, STAFF_A, older), null, "A's expired ymd+2 row is deleted");
   assert.deepEqual(flightNos(flightsOf(db, STAFF_A, today)), ["CX200"]);
-  assert.deepEqual(flightNos(flightsOf(db, STAFF_A, yesterday)), ["CX300"], "yesterday leftover stays without official actual");
+  assert.equal(flightsOf(db, STAFF_A, yesterday), null, "yesterday leftover without a receipt today is deleted");
   assert.deepEqual(flightNos(flightsOf(db, STAFF_B, older)), ["CX100"], "GET A must not prune B");
   assert.deepEqual(flightNos(flightsOf(db, STAFF_B, today)), ["CX200"]);
   console.log("ok - GET prunes only the requested staff");
@@ -173,8 +175,8 @@ const keepYday = [{ flight: "CX300", dir: "A", time: "22:00" }];
   await runAllStaffSweep(d1FromSqlite(db));
   assert.equal(flightsOf(db, STAFF_A, older), null);
   assert.equal(flightsOf(db, STAFF_B, older), null);
-  assert.deepEqual(flightNos(flightsOf(db, STAFF_B, yesterday)), ["CX300"]);
-  console.log("ok - scheduled worker sweep prunes every staff; expiry rules unchanged");
+  assert.equal(flightsOf(db, STAFF_B, yesterday), null, "sweep drops a stale yesterday order");
+  console.log("ok - scheduled worker sweep prunes every staff");
 }
 
 {
@@ -185,6 +187,44 @@ const keepYday = [{ flight: "CX300", dir: "A", time: "22:00" }];
   assert.equal(flightsOf(db, STAFF_A, older), null);
   assert.deepEqual(flightNos(flightsOf(db, STAFF_B, older)), ["CX100"]);
   console.log("ok - pruneStoredOrders with staffId leaves other staff alone");
+}
+
+{
+  const db = freshDb();
+  seedOrder(db, STAFF_A, yesterday, [{ flight: "CX663", dir: "D", time: "08:00" }]);
+  const { status, data } = await readJson(await onRequestPut({
+    request: req("PUT", "https://example.test/api/myorder", {
+      staff_id: STAFF_A,
+      ymd: yesterday,
+      merge: true,
+      flights: [{ flight: "CX702", dir: "A", time: "23:10" }],
+    }),
+    env: envWith(db),
+  }));
+  assert.equal(status, 200);
+  assert.equal(data.ok, true);
+  assert.deepEqual(flightNos(data.flights), ["CX702"], "writer merge keeps the new delayed arrival and drops stale CX663");
+  assert.equal(hkYmdAt(Date.parse(data.flights[0].ordered_at)), today);
+  assert.deepEqual(flightNos(flightsOf(db, STAFF_A, yesterday)), ["CX702"]);
+
+  const again = await readJson(await onRequestGet({
+    request: req("GET", `https://example.test/api/myorder?staff_id=${STAFF_A}`),
+    env: envWith(db),
+  }));
+  assert.equal(again.status, 200);
+  const kept = (again.data.orders || []).find((o) => o.ymd === yesterday);
+  assert.ok(kept, "yesterday row stays while the delayed arrival is active");
+  assert.deepEqual(flightNos(kept.flights), ["CX702"]);
+  console.log("ok - writer order today for yesterday flight survives prune");
+}
+
+{
+  const prev = [{ flight: "CX702", dir: "A", ordered_at: "2026-11-29T04:00:00.000Z", info: "1A" }];
+  const carried = carryOrderedAt(prev, [{ flight: "CX702", dir: "A", time: "23:10", info: "1A" }]);
+  assert.equal(carried[0].ordered_at, "2026-11-29T04:00:00.000Z", "session write must not wipe a writer receipt");
+  const stamped = carryOrderedAt(prev, [{ flight: "CX702", dir: "A", ordered_at: "2026-11-29T05:00:00.000Z" }]);
+  assert.equal(stamped[0].ordered_at, "2026-11-29T05:00:00.000Z", "a new writer receipt replaces the old one");
+  console.log("ok - carryOrderedAt keeps the stored receipt");
 }
 
 console.log("test_myorder_prune_scope ok");
