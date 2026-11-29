@@ -1,4 +1,11 @@
 import { getSession, json, normalizeStaffId } from "../_lib/auth.js";
+import { parseCsv, feedYmd } from "../_lib/flight-times.js";
+import {
+  pruneExpiredFlights,
+  shouldDeleteEmptyOrderRow,
+  shiftYmd,
+  buildOfficialActualIndex,
+} from "../_lib/myorder-expiry.js";
 
 function timingSafeEqualStr(a, b) {
   const enc = new TextEncoder();
@@ -189,8 +196,18 @@ export function mergeFlights(existing, incoming) {
   return sortFlightsByTime(out);
 }
 
-export function dropFlightsFromList(prev, drop) {
-  const keys = new Set((drop || []).map((f) => flightKey(f && f.flight)).filter(Boolean));
+export function dropFlightsFromList(prev, drop, rowYmd) {
+  // A drop item with a date only applies to that day's row. This stops a
+  // past Done (e.g. CX360 on 2026-11-25) from clearing today's same flight.
+  const row = normYmd(rowYmd);
+  const keys = new Set();
+  for (const f of drop || []) {
+    const k = flightKey(f && f.flight);
+    if (!k) continue;
+    const y = normYmd(f && (f.ymd || f.date));
+    if (y && row && y !== row) continue;
+    keys.add(k);
+  }
   if (!keys.size) return Array.isArray(prev) ? prev.slice() : [];
   return (prev || []).filter((f) => f && !keys.has(flightKey(f.flight)));
 }
@@ -314,13 +331,15 @@ function cleanFlights(input) {
     const time = normTime(typeof item === "string" ? "" : item.time);
     const dir = normDir(typeof item === "string" ? "" : item.dir);
     const info = typeof item === "string" ? "" : normInfo(item.info);
-    const key = flight + "|" + time + "|" + dir;
+    const ymd = typeof item === "string" ? null : normYmd(item.ymd || item.date);
+    const key = flight + "|" + time + "|" + dir + "|" + (ymd || "");
     if (seen.has(key)) continue;
     seen.add(key);
     const rec = { flight };
     if (time) rec.time = time;
     if (dir) rec.dir = dir;
     if (info) rec.info = info;
+    if (ymd) rec.ymd = ymd;
     out.push(rec);
   }
   return out;
@@ -382,7 +401,7 @@ function formatRows(rows) {
   });
 }
 
-function keepExistingInfo(prevFlights, nextFlights) {
+export function keepExistingInfo(prevFlights, nextFlights) {
   const prev = Array.isArray(prevFlights) ? prevFlights : [];
   return (nextFlights || []).map((f) => {
     if (!f || f.info) return f;
@@ -431,7 +450,7 @@ async function upsertOrder(db, staffId, ymd, { flights, misc, keepInfo, mergeMis
     nextFlights = keepInfo ? keepExistingInfo(prevFlights, incoming) : incoming;
   }
   if (dropFlights && dropFlights.length) {
-    nextFlights = dropFlightsFromList(nextFlights, dropFlights);
+    nextFlights = dropFlightsFromList(nextFlights, dropFlights, ymd);
   }
   const nextMisc = misc ? (mergeMiscWithPrev ? mergeMisc(prevMisc, misc) : misc) : prevMisc;
   const now = new Date().toISOString();
@@ -441,6 +460,81 @@ async function upsertOrder(db, staffId, ymd, { flights, misc, keepInfo, mergeMis
      ON CONFLICT(staff_id, ymd) DO UPDATE SET flights = excluded.flights, misc = excluded.misc, updated_at = excluded.updated_at`
   ).bind(staffId, ymd, JSON.stringify(nextFlights), JSON.stringify(nextMisc), now).run();
   return { at: now, flights: nextFlights, misc: nextMisc };
+}
+
+
+async function loadOfficialActualIndex(db, extraYmds) {
+  const today = feedYmd(0);
+  const ymds = new Set([today, shiftYmd(today, -1), shiftYmd(today, 1)]);
+  for (const y of extraYmds || []) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(y || ""))) {
+      ymds.add(y);
+      ymds.add(shiftYmd(y, -1));
+      ymds.add(shiftYmd(y, 1));
+    }
+  }
+  const feeds = [];
+  for (const ymd of ymds) {
+    try {
+      const row = await db.prepare("SELECT csv FROM excel_feed WHERE ymd = ?").bind(ymd).first();
+      if (row && row.csv) feeds.push({ ymd, rows: parseCsv(row.csv) });
+    } catch {}
+  }
+  return buildOfficialActualIndex(feeds);
+}
+
+/**
+ * Persist auto-expiry on the server: drop flights 24h after official ATA/ATD
+ * (excel_feed ata is already At gate / Dep only), or after scheduled ymd+2
+ * if no official actual. Delete empty leftover rows for ymd < today.
+ * When staffId is omitted, prune every staff so all devices see the same result.
+ */
+async function pruneStoredOrders(db, { staffId = null, ymd = null, nowMs = Date.now(), todayYmd = feedYmd(0) } = {}) {
+  await ensureSchema(db);
+  let sql = "SELECT staff_id, ymd, flights, misc, updated_at FROM my_orders";
+  const binds = [];
+  if (staffId && ymd) {
+    sql += " WHERE staff_id = ? AND ymd = ?";
+    binds.push(staffId, ymd);
+  } else if (staffId) {
+    sql += " WHERE staff_id = ?";
+    binds.push(staffId);
+  }
+  const res = binds.length
+    ? await db.prepare(sql).bind(...binds).all()
+    : await db.prepare(sql).all();
+  const rows = (res && res.results) || [];
+  const official = await loadOfficialActualIndex(db, rows.map((r) => r.ymd));
+  const stmts = [];
+  const nowIso = new Date(nowMs).toISOString();
+  for (const row of rows) {
+    let flights = [];
+    try { flights = JSON.parse(row.flights || "[]"); } catch { flights = []; }
+    if (!Array.isArray(flights)) flights = [];
+    const misc = parseMisc(row.misc);
+    const nextMisc = pruneExpiredMisc(misc, nowMs);
+    const nextFlights = pruneExpiredFlights(flights, row.ymd, official, nowMs, todayYmd);
+    const changed = nextFlights.length !== flights.length || nextMisc.length !== misc.length;
+    if (shouldDeleteEmptyOrderRow(row.ymd, nextFlights, nextMisc, todayYmd)) {
+      stmts.push(db.prepare("DELETE FROM my_orders WHERE staff_id = ? AND ymd = ?").bind(row.staff_id, row.ymd));
+      continue;
+    }
+    if (changed) {
+      stmts.push(db.prepare(
+        "UPDATE my_orders SET flights = ?, misc = ?, updated_at = ? WHERE staff_id = ? AND ymd = ?"
+      ).bind(JSON.stringify(nextFlights), JSON.stringify(nextMisc), nowIso, row.staff_id, row.ymd));
+    }
+  }
+  // Sweep leftover empty rows for all staff when we did a scoped prune.
+  if (staffId) {
+    stmts.push(db.prepare(
+      `DELETE FROM my_orders
+       WHERE ymd < ?
+         AND (flights IS NULL OR flights = '' OR flights = '[]')
+         AND (misc IS NULL OR misc = '' OR misc = '[]')`
+    ).bind(todayYmd));
+  }
+  if (stmts.length) await db.batch(stmts);
 }
 
 export async function onRequestGet(context) {
@@ -456,22 +550,28 @@ export async function onRequestGet(context) {
     staffId = sess.staff_id;
   }
   const ymd = normYmd(url.searchParams.get("ymd"));
-  const rows = await loadOrders(context.env.DB, staffId, ymd);
   const nowMs = Date.now();
-  const stmts = [];
-  const nowIso = new Date().toISOString();
-  for (const row of rows) {
-    const misc = parseMisc(row.misc);
-    const next = pruneExpiredMisc(misc, nowMs);
-    if (next.length !== misc.length) {
-      row.misc = JSON.stringify(next);
-      stmts.push(context.env.DB.prepare(
-        "UPDATE my_orders SET misc = ?, updated_at = ? WHERE staff_id = ? AND ymd = ?"
-      ).bind(row.misc, nowIso, staffId, row.ymd));
-    }
-  }
-  if (stmts.length) await context.env.DB.batch(stmts);
+  const todayYmd = feedYmd(0);
+  // Prune only this staff (all their days). The all-staff sweep runs on a
+  // schedule (00:30 / 06:30 HKT) so unread boards still expire.
+  await pruneStoredOrders(context.env.DB, { staffId, nowMs, todayYmd });
+  const rows = await loadOrders(context.env.DB, staffId, ymd);
   return json({ ok: true, staff_id: staffId, orders: formatRows(rows) });
+}
+
+export async function onRequestPost(context) {
+  if (!writeKeyOk(context.request, context.env)) return json({ error: "未授權" }, 401);
+  let body = {};
+  try {
+    const raw = await context.request.json();
+    if (raw && typeof raw === "object") body = raw;
+  } catch {}
+  const sweep = body.sweep === true || body.sweep === "all";
+  if (!sweep) return json({ error: "格式不正確" }, 400);
+  const nowMs = Date.now();
+  const todayYmd = feedYmd(0);
+  await pruneStoredOrders(context.env.DB, { nowMs, todayYmd });
+  return json({ ok: true, sweep: "all", today: todayYmd });
 }
 
 export async function onRequestPut(context) {
@@ -531,9 +631,10 @@ export async function onRequestPut(context) {
   const saved = await upsertOrder(context.env.DB, staffId, ymd, {
     flights,
     misc,
-    keepInfo: !asWriter,
+    keepInfo: true,
     mergeMiscWithPrev: !asWriter,
-    protectExisting: !asWriter && !replace,
+    // Session replace must not shrink the day. Removals need drop or DELETE.
+    protectExisting: !asWriter,
     mergeWriter,
     dropFlights,
   });
@@ -541,7 +642,26 @@ export async function onRequestPut(context) {
     // Unassign only the flights in this write, not the staff member's whole day.
     await unassignFlightsFromOthers(context.env.DB, staffId, ymd, flights, shareWith);
   }
-  return json({ ok: true, staff_id: staffId, ymd, flights: saved.flights, misc: saved.misc, updated_at: saved.at });
+  const nowMs = Date.now();
+  const todayYmd = feedYmd(0);
+  await pruneStoredOrders(context.env.DB, { staffId, ymd, nowMs, todayYmd });
+  const pruned = await context.env.DB.prepare(
+    "SELECT flights, misc, updated_at FROM my_orders WHERE staff_id = ? AND ymd = ?"
+  ).bind(staffId, ymd).first();
+  if (!pruned) {
+    return json({ ok: true, staff_id: staffId, ymd, flights: [], misc: [], updated_at: saved.at, pruned: true });
+  }
+  let outFlights = [];
+  try { outFlights = JSON.parse(pruned.flights || "[]"); } catch { outFlights = []; }
+  if (!Array.isArray(outFlights)) outFlights = [];
+  return json({
+    ok: true,
+    staff_id: staffId,
+    ymd,
+    flights: outFlights,
+    misc: parseMisc(pruned.misc),
+    updated_at: pruned.updated_at || saved.at,
+  });
 }
 
 export async function onRequestDelete(context) {
@@ -561,8 +681,9 @@ export async function onRequest(context) {
   const method = context.request.method;
   if (method === "GET") return onRequestGet(context);
   if (method === "PUT") return onRequestPut(context);
+  if (method === "POST") return onRequestPost(context);
   if (method === "DELETE") return onRequestDelete(context);
-  return json({ error: "Method Not Allowed" }, 405, { Allow: "GET, PUT, DELETE" });
+  return json({ error: "Method Not Allowed" }, 405, { Allow: "GET, PUT, POST, DELETE" });
 }
 
-export { mergeMisc, cleanMisc, parseMisc };
+export { mergeMisc, cleanMisc, parseMisc, pruneStoredOrders, writeKeyOk };
