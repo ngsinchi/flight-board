@@ -15,23 +15,97 @@ function hhmm(v) {
   return m ? pad2(m[1]) + ":" + m[2] : "";
 }
 
-function hkNow() {
+function hkClockParts(now) {
+  const instant = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
   const fmt = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
   });
   const p = {};
-  for (const x of fmt.formatToParts(new Date())) p[x.type] = x.value;
+  for (const x of fmt.formatToParts(instant)) p[x.type] = x.value;
+  return p;
+}
+
+function hkNow(now) {
+  const p = hkClockParts(now);
   return new Date(p.year + "-" + p.month + "-" + p.day + "T" + p.hour + ":" + p.minute + ":" + p.second + "+08:00");
 }
 
-export function hkYmd(offset) {
-  const d = new Date(hkNow().getTime());
+export function hkYmd(offset, now) {
+  const d = new Date(hkNow(now).getTime());
   d.setDate(d.getDate() + (offset || 0));
   const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" });
   const p = {};
   for (const x of fmt.formatToParts(d)) p[x.type] = x.value;
   return p.year + "-" + p.month + "-" + p.day;
+}
+
+// Control Sheet starts the next HKT calendar day's tab at 22:00:00 inclusive.
+const EXCEL_NEXT_DAY_AT = "22:00:00";
+const EXCEL_DATE_PARAMS = ["ymd", "date", "day", "target", "for"];
+
+export function excelNextDayOpen(now) {
+  const p = hkClockParts(now);
+  let clock = p.hour + ":" + p.minute + ":" + p.second;
+  if (p.hour === "24") clock = "00:00:00";
+  return clock >= EXCEL_NEXT_DAY_AT;
+}
+
+export function parseExcelYmd(raw, now) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const low = s.toLowerCase();
+  if (low === "today") return hkYmd(0, now);
+  if (low === "tomorrow") return hkYmd(1, now);
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const y = +m[1], mo = +m[2], d = +m[3];
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+  return s;
+}
+
+export function excelFeedDates(now, query) {
+  const instant = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  if (query) {
+    const ymd = parseExcelYmd(query, instant);
+    if (!ymd) return null;
+    return [ymd];
+  }
+  const today = hkYmd(0, instant);
+  if (!excelNextDayOpen(instant)) return [today];
+  return [today, hkYmd(1, instant)];
+}
+
+export function excelRequestPlan(url, now) {
+  const instant = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  let raw = "";
+  if (url && url.searchParams) {
+    for (const name of EXCEL_DATE_PARAMS) {
+      const v = url.searchParams.get(name);
+      if (v && String(v).trim()) { raw = String(v).trim(); break; }
+    }
+  }
+  if (raw) {
+    const ymd = parseExcelYmd(raw, instant);
+    if (!ymd) return { error: "bad date" };
+    return { dates: [ymd], cacheKey: ymd, explicit: true };
+  }
+  const dates = excelFeedDates(instant, "");
+  return { dates, cacheKey: dates.join("+"), explicit: false };
+}
+
+export function excelFvGap(dates, now) {
+  const instant = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const today = hkYmd(0, instant);
+  const tomorrow = hkYmd(1, instant);
+  const missing = (dates || []).filter(d => d !== today && d !== tomorrow);
+  if (!missing.length) return "";
+  // Measured 2026-11-29: FV date_filter=today|tomorrow returns that duty day
+  // (the payload has no date field). date_filter=YYYY-MM-DD returns HTTP 500
+  // {"error":"An error occurred while retrieving data."}. HKIA ?date=YYYY-MM-DD
+  // still returns blocks that carry their own date. No rows are invented.
+  return "FV date_filter accepts only today or tomorrow (a YYYY-MM-DD returns HTTP 500); " + missing.join(",") + " is served from HKIA only";
 }
 
 function shiftYmd(ymd, days) {
@@ -430,7 +504,7 @@ function dropStaleFvActuals(rec) {
   rec.st = "";
   return rec;
 }
-function normalizeFv(r, dateFilter, arrDep, stale) {
+function normalizeFv(r, dateFilter, arrDep, stale, stamp) {
   const flight = normNo(r.Flight || "");
   if (String(r.Flight || "").includes("[")) return null;
   const al = airlineOf(flight);
@@ -439,7 +513,8 @@ function normalizeFv(r, dateFilter, arrDep, stale) {
   const cargo = isCargo({ al, t, type: r.Type || "", flight });
   if (al === "3S" && !cargo) return null;
   const arr = arrDep === "a";
-  const ymd = dateFilter === "tomorrow" ? hkYmd(1) : (dateFilter === "today" ? hkYmd(0) : dateFilter);
+  const stamped = stamp && stamp[dateFilter];
+  const ymd = stamped || (dateFilter === "tomorrow" ? hkYmd(1) : (dateFilter === "today" ? hkYmd(0) : dateFilter));
   return {
     date: dateFilter, dir: arr ? "arr" : "dep", al, flight, t, ymd, schedYmd: ymd,
     type: r.Type || "", std: (arr ? r.STA : r.STD) || "", etd: (arr ? r.ETA : r.ETD) || "",
@@ -520,7 +595,7 @@ async function fetchFvOne(airline, arrDep, dateFilter) {
   return { rows, stale };
 }
 
-async function loadFv(dateFilters) {
+async function loadFv(dateFilters, stamp) {
   const jobs = [];
   for (const dateFilter of dateFilters) {
     for (const arrDep of ["a", "D"]) {
@@ -532,7 +607,7 @@ async function loadFv(dateFilters) {
   const parts = await poolMap(jobs, 8, async job => {
     try {
       const packed = await fetchFvOne(job.al, job.arrDep, job.dateFilter);
-      return (packed.rows || []).map(r => normalizeFv(r, job.dateFilter, job.arrDep, packed.stale)).filter(Boolean);
+      return (packed.rows || []).map(r => normalizeFv(r, job.dateFilter, job.arrDep, packed.stale, stamp)).filter(Boolean);
     } catch {
       return [];
     }
@@ -574,29 +649,42 @@ function betterRow(a, b) {
   return a;
 }
 
-function toCsvRows(rows, today) {
+function operatingYmd(r, now) {
+  if (!r) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(r.ymd || "")) return r.ymd;
+  if (r.date === "tomorrow") return hkYmd(1, now);
+  if (r.date === "today") return hkYmd(0, now);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(r.date || "")) return r.date;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(r.opYmd || "")) return r.opYmd;
+  return "";
+}
+
+function toCsvRows(rows, dates, now) {
+  const want = new Set(dates || []);
   const map = new Map();
   (rows || []).forEach(r => {
-    const onToday = r.date === "today" || r.ymd === today || r.opYmd === today || r.schedYmd === today;
-    if (!onToday) return;
+    const ymd = operatingYmd(r, now);
+    if (!ymd || !want.has(ymd)) return;
     const fl = flightKey(r.flight);
     if (!fl) return;
     const dir = r.dir === "arr" ? "A" : "D";
-    const rec = { key: fl + dir, flight: fl, dir, eta: hhmm(r.etd), ata: hhmm(r.atd), bay: r.st || "", dayDelay: !!r.dayDelay };
-    const prev = map.get(rec.key);
-    if (!prev) { map.set(rec.key, rec); return; }
+    const rec = { key: fl + dir, flight: fl, dir, eta: hhmm(r.etd), ata: hhmm(r.atd), bay: r.st || "", ymd, dayDelay: !!r.dayDelay };
+    const id = ymd + "|" + rec.key;
+    const prev = map.get(id);
+    if (!prev) { map.set(id, rec); return; }
     const win = betterRow({ atd: prev.ata, etd: prev.eta, st: prev.bay, dayDelay: prev.dayDelay }, r);
-    map.set(rec.key, {
+    map.set(id, {
       key: rec.key,
       flight: rec.flight,
       dir,
       eta: hhmm(win.etd || win.eta),
       ata: hhmm(win.atd || win.ata),
       bay: primaryStand(win.st || win.bay || ""),
+      ymd,
       dayDelay: !!win.dayDelay
     });
   });
-  return Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
+  return Array.from(map.values()).sort((a, b) => (a.ymd + "|" + a.key).localeCompare(b.ymd + "|" + b.key));
 }
 
 function csvEscape(s) {
@@ -605,9 +693,9 @@ function csvEscape(s) {
 }
 
 function rowsToCsv(list) {
-  const lines = ["key,flight,dir,eta,ata,bay"];
+  const lines = ["key,flight,dir,eta,ata,bay,ymd"];
   for (const r of list) {
-    lines.push([r.key, r.flight, r.dir, r.eta, r.ata, r.bay].map(csvEscape).join(","));
+    lines.push([r.key, r.flight, r.dir, r.eta, r.ata, r.bay, r.ymd].map(csvEscape).join(","));
   }
   return "\uFEFF" + lines.join("\n") + "\n";
 }
@@ -626,7 +714,8 @@ function parseCsv(text) {
       dir: cols[idx.dir] || "",
       eta: cols[idx.eta] || "",
       ata: cols[idx.ata] || "",
-      bay: cols[idx.bay] || ""
+      bay: cols[idx.bay] || "",
+      ymd: idx.ymd == null ? "" : (cols[idx.ymd] || "")
     };
   }).filter(r => r.key);
 }
@@ -634,10 +723,29 @@ function parseCsv(text) {
 function mergePrev(fresh, prev) {
   // Fresh-only keys: do not keep previous CSV rows that are absent from the
   // new FV+HKIA merge (prevents stale day-delay leftovers in the Excel feed).
-  const oldMap = new Map();
-  (prev || []).forEach(r => { if (r && r.key) oldMap.set(r.key, r); });
+  const oldById = new Map();
+  const oldByKey = new Map();
+  (prev || []).forEach(r => {
+    if (!r || !r.key) return;
+    oldById.set((r.ymd || "") + "|" + r.key, r);
+    const group = oldByKey.get(r.key);
+    if (group) group.push(r);
+    else oldByKey.set(r.key, [r]);
+  });
+  const freshCount = new Map();
+  (fresh || []).forEach(r => {
+    if (!r || !r.key) return;
+    freshCount.set(r.key, (freshCount.get(r.key) || 0) + 1);
+  });
   return (fresh || []).map(r => {
-    const old = oldMap.get(r.key);
+    let old = r && r.ymd ? oldById.get(r.ymd + "|" + r.key) : null;
+    if (!old && r && r.key) {
+      const group = oldByKey.get(r.key) || [];
+      // A cache written before the ymd column has one row per flight. Reuse
+      // it only when this key is unique on both sides, so today's bay/eta
+      // cannot be copied onto tomorrow's row of the same flight number.
+      if (group.length === 1 && !group[0].ymd && freshCount.get(r.key) === 1) old = group[0];
+    }
     if (!old) return r;
     return {
       key: r.key,
@@ -645,19 +753,44 @@ function mergePrev(fresh, prev) {
       dir: r.dir || old.dir,
       eta: hasVal(r.eta) ? r.eta : (old.eta || ""),
       ata: hasVal(r.ata) ? r.ata : (old.ata || ""),
-      bay: hasVal(r.bay) ? r.bay : (old.bay || "")
+      bay: hasVal(r.bay) ? r.bay : (old.bay || ""),
+      ymd: r.ymd || old.ymd || ""
     };
-  }).sort((a, b) => a.key.localeCompare(b.key));
+  }).sort((a, b) => ((a.ymd || "") + "|" + a.key).localeCompare((b.ymd || "") + "|" + b.key));
 }
 
-export async function buildTimesCsv(prevCsv) {
-  const today = hkYmd(0);
+function fvFiltersForDates(dates, now) {
+  const today = hkYmd(0, now);
+  const tomorrow = hkYmd(1, now);
+  const filters = [];
+  for (const d of dates || []) {
+    if (d === today) filters.push("today");
+    else if (d === tomorrow) filters.push("tomorrow");
+  }
+  return filters;
+}
+
+export async function buildTimesCsv(prevCsv, opts) {
+  const now = (opts && opts.now) || new Date();
+  let dates = opts && opts.dates;
+  if (!dates || !dates.length) {
+    dates = excelFeedDates(now, (opts && opts.ymd) || "");
+  }
+  if (!dates || !dates.length) {
+    const err = new Error("bad date");
+    err.code = "BAD_YMD";
+    throw err;
+  }
+  const loadFvFn = (opts && opts.loadFv) || loadFv;
+  const loadHkiaFn = (opts && opts.loadHkia) || loadHkia;
+  const stamp = { today: hkYmd(0, now), tomorrow: hkYmd(1, now) };
+  const fvFilters = fvFiltersForDates(dates, now);
   const [fvRows, hkiaRows] = await Promise.all([
-    loadFv(["today"]),
-    loadHkia([today])
+    fvFilters.length ? loadFvFn(fvFilters, stamp) : Promise.resolve([]),
+    loadHkiaFn(dates)
   ]);
   const merged = mergeRows(fvRows, hkiaRows);
-  const fresh = toCsvRows(merged, today);
+  const fresh = toCsvRows(merged, dates, now);
   return rowsToCsv(mergePrev(fresh, parseCsv(prevCsv)));
 }
 
