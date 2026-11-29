@@ -131,7 +131,7 @@ function dutyYmd(r) {
   return hkYmd(0);
 }
 
-function actualStamp(timeStr, r) {
+function actualStamp(timeStr, r, now) {
   const opYmd = (r && (r.opYmd || r.ymd)) || dutyYmd(r);
   let at = dayStamp(opYmd, timeStr);
   if (!at) return null;
@@ -139,6 +139,12 @@ function actualStamp(timeStr, r) {
   const std = r ? dayStamp(schedYmd, r.std) : null;
   if (schedYmd === opYmd && std && at.getTime() < std.getTime() - 6 * 60 * 60 * 1000) {
     at = new Date(at.getTime() + 24 * 60 * 60 * 1000);
+  } else if (std && at.getTime() > std.getTime() + 6 * 60 * 60 * 1000) {
+    const ts = (now || hkNow()).getTime();
+    if (at.getTime() > ts + 5 * 60 * 1000) {
+      const rolled = new Date(at.getTime() - 24 * 60 * 60 * 1000);
+      if (rolled.getTime() <= ts + 5 * 60 * 1000) at = rolled;
+    }
   }
   return at;
 }
@@ -503,6 +509,96 @@ async function poolMap(items, limit, fn) {
   return out;
 }
 
+const FV_CACHE_TTL_MS = 8 * 60 * 1000;
+const FV_PAGE_CONCURRENCY = 6;
+
+async function ensureFvCacheSchema(db) {
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS fv_page_cache (
+      ymd TEXT NOT NULL,
+      airline TEXT NOT NULL,
+      arr_dep TEXT NOT NULL,
+      page INTEGER NOT NULL,
+      total_pages INTEGER,
+      rows_json TEXT NOT NULL,
+      fetched_at INTEGER NOT NULL,
+      PRIMARY KEY (ymd, airline, arr_dep, page)
+    )`
+  ).run();
+}
+
+function fvCacheYmd(dateFilter) {
+  if (dateFilter === "tomorrow") return hkYmd(1);
+  if (dateFilter === "today") return hkYmd(0);
+  return String(dateFilter || hkYmd(0));
+}
+
+async function readFvPages(db, ymd, airline, arrDep) {
+  if (!db) return [];
+  try {
+    const res = await db.prepare(
+      "SELECT page, total_pages, rows_json, fetched_at FROM fv_page_cache WHERE ymd = ? AND airline = ? AND arr_dep = ?"
+    ).bind(ymd, airline, arrDep).all();
+    return res.results || [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeFvPage(db, ymd, airline, arrDep, page, totalPages, rows) {
+  if (!db) return;
+  await db.prepare(
+    `INSERT INTO fv_page_cache (ymd, airline, arr_dep, page, total_pages, rows_json, fetched_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(ymd, airline, arr_dep, page) DO UPDATE SET
+       total_pages = excluded.total_pages,
+       rows_json = excluded.rows_json,
+       fetched_at = excluded.fetched_at`
+  ).bind(ymd, airline, arrDep, page, totalPages || 1, JSON.stringify(rows || []), Date.now()).run();
+}
+
+function rowsFromCachedPages(cached) {
+  const rows = [];
+  let stale = false;
+  const now = Date.now();
+  for (const rec of cached || []) {
+    if (now - Number(rec.fetched_at || 0) > FV_CACHE_TTL_MS) stale = true;
+    try {
+      const part = JSON.parse(rec.rows_json || "[]");
+      if (Array.isArray(part)) rows.push(...part);
+    } catch {}
+  }
+  return { rows, stale };
+}
+
+function cachedTotalPages(cached) {
+  let total = 1;
+  for (const rec of cached || []) {
+    const n = Number(rec.total_pages || 0);
+    if (n > total) total = n;
+  }
+  return total;
+}
+
+function missingOrStalePages(cached, total) {
+  const now = Date.now();
+  const fresh = new Set();
+  for (const rec of cached || []) {
+    if (now - Number(rec.fetched_at || 0) <= FV_CACHE_TTL_MS) fresh.add(Number(rec.page));
+  }
+  const missing = [];
+  for (let p = 1; p <= total; p++) {
+    if (!fresh.has(p)) missing.push(p);
+  }
+  // Refresh later pages first so afternoon stands are not starved by early pages.
+  missing.sort((a, b) => {
+    if (a === 1) return -1;
+    if (b === 1) return 1;
+    return b - a;
+  });
+  return missing;
+}
+
 async function fetchFvOne(airline, arrDep, dateFilter) {
   const q = "&ha_filter=all&flight_id=" + encodeURIComponent(airline) + "&date_filter=" + dateFilter + "&arr_dep=" + arrDep;
   const headers = { Accept: "application/json", "User-Agent": "Mozilla/5.0" };
@@ -510,24 +606,76 @@ async function fetchFvOne(airline, arrDep, dateFilter) {
   const stale = isFvFeedStale(first && first.last_update_time);
   let rows = first.rows || [];
   const total = first.total_pages || 1;
-  if (total < 2) return { rows, stale };
+  if (total < 2) return { rows, stale, total, pageRows: { 1: first.rows || [] } };
   const pages = [];
   for (let p = 2; p <= total; p++) pages.push(p);
-  const rest = await poolMap(pages, 6, p => fetchJsonRetry(FV + "?page=" + p + q, headers, 8000));
-  rest.forEach(data => {
-    if (data && data.rows) rows = rows.concat(data.rows);
+  const rest = await poolMap(pages, FV_PAGE_CONCURRENCY, p => fetchJsonRetry(FV + "?page=" + p + q, headers, 8000));
+  const pageRows = { 1: first.rows || [] };
+  rest.forEach((data, i) => {
+    if (data && data.rows) {
+      rows = rows.concat(data.rows);
+      pageRows[pages[i]] = data.rows;
+    }
   });
-  return { rows, stale };
+  return { rows, stale, total, pageRows };
 }
 
-async function loadFv(dateFilters) {
+async function fetchFvOneCached(db, job) {
+  const ymd = fvCacheYmd(job.dateFilter);
+  const cached = await readFvPages(db, ymd, job.al, job.arrDep);
+  let total = cachedTotalPages(cached);
+  const need = missingOrStalePages(cached, Math.max(total, 1));
+  if (!need.length) {
+    const packed = rowsFromCachedPages(cached);
+    return packed;
+  }
+  const q = "&ha_filter=all&flight_id=" + encodeURIComponent(job.al) + "&date_filter=" + job.dateFilter + "&arr_dep=" + job.arrDep;
+  const headers = { Accept: "application/json", "User-Agent": "Mozilla/5.0" };
+  try {
+    if (need.includes(1) || total < 2) {
+      const first = await fetchJsonRetry(FV + "?page=1" + q, headers, 8000);
+      total = first.total_pages || 1;
+      await writeFvPage(db, ymd, job.al, job.arrDep, 1, total, first.rows || []);
+    }
+    const restNeed = missingOrStalePages(await readFvPages(db, ymd, job.al, job.arrDep), total).filter(p => p > 1);
+    if (restNeed.length) {
+      const rest = await poolMap(restNeed, FV_PAGE_CONCURRENCY, p => fetchJsonRetry(FV + "?page=" + p + q, headers, 8000));
+      for (let i = 0; i < restNeed.length; i++) {
+        const data = rest[i];
+        if (data && data.rows) {
+          await writeFvPage(db, ymd, job.al, job.arrDep, restNeed[i], total, data.rows);
+        }
+      }
+    }
+  } catch {}
+  const latest = await readFvPages(db, ymd, job.al, job.arrDep);
+  return rowsFromCachedPages(latest);
+}
+
+async function loadFv(dateFilters, db) {
   const jobs = [];
+  // Departures first: afternoon dep stands were previously dropped when
+  // many airline fetches ran in parallel and later pages timed out.
   for (const dateFilter of dateFilters) {
-    for (const arrDep of ["a", "D"]) {
+    for (const arrDep of ["D", "a"]) {
       for (const al of AIRLINES) {
         jobs.push({ al, arrDep, dateFilter });
       }
     }
+  }
+  if (db) {
+    try { await ensureFvCacheSchema(db); } catch {}
+    const parts = [];
+    // One airline/direction at a time so CX departures can finish all pages.
+    for (const job of jobs) {
+      try {
+        const packed = await fetchFvOneCached(db, job);
+        parts.push((packed.rows || []).map(r => normalizeFv(r, job.dateFilter, job.arrDep, packed.stale)).filter(Boolean));
+      } catch {
+        parts.push([]);
+      }
+    }
+    return parts.flat();
   }
   const parts = await poolMap(jobs, 8, async job => {
     try {
@@ -650,10 +798,10 @@ function mergePrev(fresh, prev) {
   }).sort((a, b) => a.key.localeCompare(b.key));
 }
 
-export async function buildTimesCsv(prevCsv) {
+export async function buildTimesCsv(prevCsv, db) {
   const today = hkYmd(0);
   const [fvRows, hkiaRows] = await Promise.all([
-    loadFv(["today"]),
+    loadFv(["today"], db),
     loadHkia([today])
   ]);
   const merged = mergeRows(fvRows, hkiaRows);
@@ -661,5 +809,5 @@ export async function buildTimesCsv(prevCsv) {
   return rowsToCsv(mergePrev(fresh, parseCsv(prevCsv)));
 }
 
-export { hkYmd as feedYmd, parseCsv, mergePrev, applyDayDelay, mergeRows, dropUnsupportedDayDelays };
+export { hkYmd as feedYmd, parseCsv, mergePrev, applyDayDelay, mergeRows, dropUnsupportedDayDelays, actualStamp, dropFutureActuals };
 
