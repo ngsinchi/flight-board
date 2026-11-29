@@ -2027,6 +2027,9 @@ function dropStaleFvActuals(rec) {
   return rec;
 }
 async function fetchFvOne(airline, arrDep, dateFilter, onPage) {
+  // /api/fv reads fv_page_cache. Later pages return as soon as D1 does, so an
+  // origin slower than 20s does not drop afternoon stands. total_pages is the
+  // last cached page that has rows, not a stale origin total.
   const base = fvPath();
   const q = "&ha_filter=all&flight_id=" + encodeURIComponent(airline) + "&date_filter=" + dateFilter + "&arr_dep=" + arrDep;
   const first = await withFvSlot(() => fetchJsonRetry(base + "?page=1" + q, { headers: { "Accept": "application/json" } }, 20000));
@@ -2364,7 +2367,8 @@ function normalizeHkia(item, dateFilter, arrival, cargo, ymd) {
   const etd = (stt.label === "Est at" || stt.label === "Landed") ? stt.time : "";
   const atd = (stt.label === "At gate" || stt.label === "Dep") ? stt.time : "";
   const route = ((arrival ? item.origin : item.destination) || []).join(" > ");
-  const st = primaryStand(item.stand || (!arrival && item.gate) || "");
+  // 停機位 is the parking stand. HKIA `gate` is the boarding gate and must not fill it.
+  const st = primaryStand(item.stand || "");
   return {
     date: dateFilter, dir: arrival ? "arr" : "dep", al: al, flight: flight,
     t: cargo ? "F" : "J", type: "", cap: null, route: route, ymd: ymd || (dateFilter === "tomorrow" ? hkYmd(1) : hkYmd(0)), schedYmd: ymd || (dateFilter === "tomorrow" ? hkYmd(1) : hkYmd(0)), opYmd: stt.ymd || "",
