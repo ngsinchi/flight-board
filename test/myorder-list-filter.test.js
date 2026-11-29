@@ -174,6 +174,29 @@ test("arrival MyOrder rows tagged A show under 入口 and the section count matc
   assert.equal(arrFlights.includes("CX830"), false);
 });
 
+test("離港 still lists D rows when MyOrder view is off and the section count matches", () => {
+  const { board, byId } = loadBoard();
+  board.applyServerOrders(JSON.parse(JSON.stringify(ORDERS)));
+  board.state.myOrderOn = false;
+  board.state.dir = "dep";
+  board.state.date = "2026-11-28";
+  board.state.kind = "pax";
+  board.state.al = "all";
+  board.state.q = "";
+  board.setRows([
+    row("CX316", "D", "2026-11-28"),
+    row("CX830", "D", "2026-11-28"),
+    row("CX694", "A", "2026-11-28"),
+  ]);
+  board.render();
+  const depFlights = flightCells(byId("box-dep").innerHTML);
+  assert.ok(board.visibleMyOrderCount() > 0);
+  assert.deepEqual(depFlights, ["CX316", "CX830"]);
+  assert.equal(sectionCount(byId("c-dep").textContent), depFlights.length);
+  assert.equal(byId("box-dep").innerHTML.includes("呢個篩選暫時無航班"), false);
+  assert.equal(byId("sec-dep").style.display, "");
+});
+
 test("board rows already tagged dep and arr stay in those sections", () => {
   const { board, byId } = loadBoard();
   showOrders(board, "dep", [

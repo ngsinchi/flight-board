@@ -562,6 +562,12 @@ function normOrderDir(dir) {
   if (raw === "D" || low === "dep") return "D";
   return "";
 }
+function rowListDir(r) {
+  const d = normOrderDir(r && r.dir);
+  if (d === "A") return "arr";
+  if (d === "D") return "dep";
+  return "";
+}
 function myOrderKeyFromParts(date, dir, flight) {
   const ymd = orderYmd(date);
   const fl = flightKey(flight);
@@ -1233,7 +1239,7 @@ function pass(r) {
     const rowYmd = r.ymd || dutyYmd(r);
     if (rowYmd !== tabYmd) return false;
   }
-  if (state.dir !== "all" && r.dir !== state.dir) return false;
+  if (state.dir !== "all" && rowListDir(r) !== state.dir) return false;
   if (!isAllAirlines() && selectedAirlines().indexOf(r.al) < 0) return false;
   if (state.kind === "pax" && isCargo(r)) return false;
   if (state.kind === "cargo" && !isCargo(r)) return false;
@@ -1385,8 +1391,8 @@ function render() {
   const myView = !!(state.myOrderOn && hasMyOrderData());
   const showArr = myView || state.dir !== "dep";
   const showDep = myView || state.dir !== "arr";
-  const arrList = showArr ? ROWS.filter(r => r.dir === "arr" && pass(r)).sort(rowSort) : [];
-  const depList = showDep ? ROWS.filter(r => r.dir === "dep" && pass(r)).sort(rowSort) : [];
+  const arrList = showArr ? ROWS.filter(r => rowListDir(r) === "arr" && pass(r)).sort(rowSort) : [];
+  const depList = showDep ? ROWS.filter(r => rowListDir(r) === "dep" && pass(r)).sort(rowSort) : [];
   document.getElementById("sec-arr").style.display = (showArr && (arrList.length || !myView)) ? "" : "none";
   document.getElementById("sec-dep").style.display = (showDep && (depList.length || !myView)) ? "" : "none";
   document.getElementById("c-arr").textContent = showArr ? "（" + arrList.length + "）" : "";
