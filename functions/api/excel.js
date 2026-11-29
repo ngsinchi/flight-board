@@ -1,10 +1,29 @@
-import { buildTimesCsv, feedYmd } from "../_lib/flight-times.js";
+import { buildTimesCsv, excelFvGap, excelRequestPlan } from "../_lib/flight-times.js";
 
 function unauthorized() {
   return new Response("Unauthorized\n", {
     status: 401,
     headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
   });
+}
+
+function badDate() {
+  return new Response("Bad date\n", {
+    status: 400,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
+  });
+}
+
+export function excelCacheUsable(csv) {
+  const header = String(csv || "").replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] || "";
+  return header.split(",").includes("ymd");
+}
+
+export function excelCacheHeaders(plan, now) {
+  const headers = { "X-Excel-Dates": (plan.dates || []).join(",") };
+  const gap = excelFvGap(plan.dates, now);
+  if (gap) headers["X-Excel-Source-Gap"] = gap;
+  return headers;
 }
 
 function csvResponse(csv, extra = {}) {
@@ -43,9 +62,9 @@ async function saveFeed(db, ymd, csv) {
   ).bind(ymd, csv, Date.now()).run();
 }
 
-async function refresh(db, ymd, prevCsv) {
-  const csv = await buildTimesCsv(prevCsv || "");
-  await saveFeed(db, ymd, csv);
+async function refresh(db, cacheKey, prevCsv, opts) {
+  const csv = await buildTimesCsv(prevCsv || "", opts);
+  await saveFeed(db, cacheKey, csv);
   return csv;
 }
 
@@ -58,25 +77,31 @@ export async function onRequest(context) {
   const expected = context.env.EXCEL_FEED_KEY || "";
   if (!expected || key !== expected) return unauthorized();
 
-  const db = context.env.DB;
-  const ymd = feedYmd(0);
-  const force = url.searchParams.get("refresh") === "1";
-  const existing = db ? await loadFeed(db, ymd) : null;
-  const staleMs = 2 * 60 * 1000;
-  const stale = !existing || (Date.now() - Number(existing.built_at || 0) > staleMs);
+  const now = new Date();
+  const plan = excelRequestPlan(url, now);
+  if (plan.error) return badDate();
+  const extra = excelCacheHeaders(plan, now);
+  const buildOpts = { now, dates: plan.dates };
 
-  if (existing && existing.csv && !force) {
+  const db = context.env.DB;
+  const force = url.searchParams.get("refresh") === "1";
+  const existing = db ? await loadFeed(db, plan.cacheKey) : null;
+  const staleMs = 2 * 60 * 1000;
+  const usable = !!(existing && existing.csv && excelCacheUsable(existing.csv));
+  const stale = !usable || (Date.now() - Number(existing.built_at || 0) > staleMs);
+
+  if (usable && !force) {
     if (stale && context.waitUntil && db) {
-      context.waitUntil(refresh(db, ymd, existing.csv).catch(() => {}));
+      context.waitUntil(refresh(db, plan.cacheKey, existing.csv, buildOpts).catch(() => {}));
     }
-    return csvResponse(existing.csv, { "X-Excel-Cache": stale ? "stale" : "fresh" });
+    return csvResponse(existing.csv, { "X-Excel-Cache": stale ? "stale" : "fresh", ...extra });
   }
 
   if (!db) {
-    const csv = await buildTimesCsv("");
-    return csvResponse(csv, { "X-Excel-Cache": "miss" });
+    const csv = await buildTimesCsv("", buildOpts);
+    return csvResponse(csv, { "X-Excel-Cache": "miss", ...extra });
   }
 
-  const csv = await refresh(db, ymd, (existing && existing.csv) || "");
-  return csvResponse(csv, { "X-Excel-Cache": "built" });
+  const csv = await refresh(db, plan.cacheKey, (existing && existing.csv) || "", buildOpts);
+  return csvResponse(csv, { "X-Excel-Cache": "built", ...extra });
 }
