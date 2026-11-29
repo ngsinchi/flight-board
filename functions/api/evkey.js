@@ -2,7 +2,7 @@ import { getSession, json, randomToken } from "../_lib/auth.js";
 import { nameOf } from "../_lib/staff-names.js";
 import { ensureSchema as ensureDoneSchema, nameHeader } from "./done.js";
 
-export const EVS = ["989", "987", "985", "981", "978", "977"];
+export const EVS = ["989", "988", "987", "985", "981", "978", "977"];
 export const KEYS = ["1", "2", "3", "4", "5", "NA"];
 
 export function evkeyText(name, ev, key, nowMs = Date.now()) {
