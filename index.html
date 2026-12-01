@@ -859,12 +859,26 @@ function flightActualStamp(r) {
   return actualStamp(r.atd, r);
 }
 const MYORDER_PREV_DAY_EXPIRE_MS = 24 * 60 * 60 * 1000;
+function clockMinutes(timeStr) {
+  const hm = parseHms(timeStr);
+  if (!hm || hm.h > 23) return null;
+  return hm.h * 60 + hm.m;
+}
+function isLateEveningClock(timeStr) {
+  const mins = clockMinutes(timeStr);
+  return mins !== null && mins >= 22 * 60 && mins <= 23 * 60 + 59;
+}
+// James: an arrival already on MyOrder with STA or official ATA in 22:00–23:59
+// stays until Done. Midnight, a missing receipt, and the 24h timer do not remove it.
+function isLateEveningArrival(r) {
+  if (!r || normOrderDir(r.dir) !== "A") return false;
+  return isLateEveningClock(r.std) || isLateEveningClock(r.atd);
+}
 function shouldDropMyOrderFlight(r, now) {
   if (!r) return false;
   if (hiddenByDone(r)) return true;
+  if (isLateEveningArrival(r)) return false;
   const at = flightActualStamp(r);
-  // No official actual, and no new receipt, is not an expiry. A later day's
-  // unoperated stub must not wipe yesterday's order at midnight.
   if (!at) return false;
   const duty = r.schedYmd || r.ymd || dutyYmd(r);
   const prevDay = !!(duty && duty < hkYmd(0));

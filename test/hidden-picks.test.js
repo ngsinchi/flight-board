@@ -272,6 +272,7 @@ async function bootBoard(seed, clock) {
     pruneDutyCache: sandbox.pruneDutyCache,
     myOrderHas: sandbox.myOrderHas,
     keepActuals: sandbox.keepActuals,
+    rememberDoneFlights: sandbox.rememberDoneFlights,
     posts,
     store,
     el(id) { return ids.get(id); },
@@ -564,8 +565,65 @@ test("yesterday CX419 MyOrder survives midnight without a new receipt", async ()
     assert.ok(still);
     assert.equal(still.atd, "23:52");
     assert.equal(still.st, "N36");
-    const stale = Object.assign({}, arrived, { opYmd: "2026-11-30" });
-    assert.equal(board.shouldDropMyOrderFlight(stale, now), true);
+    const later = now + 48 * 60 * 60 * 1000;
+    assert.equal(board.shouldDropMyOrderFlight(arrived, later), false);
+    const staEdge = Object.assign({}, arrived, { std: "22:00", atd: "" });
+    assert.equal(board.shouldDropMyOrderFlight(staEdge, later), false);
+    const ataOnly = Object.assign({}, arrived, { std: "21:10", atd: "22:05" });
+    assert.equal(board.shouldDropMyOrderFlight(ataOnly, later), false);
+    const daytime = Object.assign({}, arrived, {
+      flight: "CX100", std: "18:00", atd: "18:20", opYmd: "2026-11-30"
+    });
+    assert.equal(board.shouldDropMyOrderFlight(daytime, now), true);
+    board.rememberDoneFlights([{ ymd: yday, dir: "arr", flight: "CX419" }]);
+    assert.equal(board.myOrderHas(arrived), false);
+    assert.equal(board.shouldDropMyOrderFlight(arrived, now), true);
+  } finally {
+    board.dispose();
+  }
+});
+
+test("clearing yesterday rows does not drop a 22:00–23:59 CX419 order", async () => {
+  const clock = { now: new Date("2026-12-02T00:21:00+08:00") };
+  const yday = "2026-12-01";
+  const today = "2026-12-02";
+  const stub = boardRow({
+    flight: "CX419",
+    dir: "arr",
+    al: "CX",
+    ymd: today,
+    schedYmd: today,
+    std: "22:40",
+    atd: "",
+    status: "",
+    src: "HKIA",
+    route: "ICN"
+  });
+  const arrived = boardRow({
+    flight: "CX419",
+    dir: "arr",
+    al: "CX",
+    ymd: yday,
+    schedYmd: yday,
+    std: "22:40",
+    atd: "23:52",
+    st: "N36",
+    status: "At gate",
+    src: "HKIA",
+    route: "ICN"
+  });
+  const board = await bootBoard({
+    cacheToday: today,
+    filters: { date: today, dir: "arr", al: "all", kind: "pax" },
+    myOrder: { flights: [yday + "|A|CX419"], times: {}, infos: {}, misc: {}, on: true },
+    rows: [stub]
+  }, clock);
+  try {
+    board.restoreRowCache();
+    assert.equal(board.pruneExpiredMyOrder(), false);
+    assert.equal(board.myOrderHas(arrived), true);
+    assert.equal(board.myOrderHas(stub), false);
+    assert.equal(board.pass(stub), false);
   } finally {
     board.dispose();
   }
