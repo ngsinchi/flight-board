@@ -185,6 +185,7 @@ async function bootBoard(seed, clock) {
     },
     querySelectorAll() { return []; },
     querySelector() { return null; },
+    elementFromPoint() { return null; },
     addEventListener() {},
     createElement() { return makeEl(); }
   };
@@ -238,7 +239,15 @@ async function bootBoard(seed, clock) {
       clearInterval(id);
     },
     boardClock: clock ? (() => clock.now) : undefined,
-    requestAnimationFrame() { return 0; },
+    requestAnimationFrame(fn) { if (typeof fn === "function") fn(); return 0; },
+    innerWidth: 1200,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    pageXOffset: 0,
+    pageYOffset: 0,
+    scrollTo() {},
+    scrollBy() {},
     cancelAnimationFrame() {},
     addEventListener() {},
     removeEventListener() {},
@@ -450,7 +459,8 @@ test("selecting tomorrow stays on that calendar day after midnight", async () =>
     assert.equal(dec1, "2026-12-01");
     assert.equal(dec2, "2026-12-02");
     const tabs = JSON.parse(JSON.stringify(board.dateTabs().map(tab => tab[0])));
-    assert.deepEqual(tabs, [board.hkYmd(-1), dec1, dec2]);
+    assert.deepEqual(tabs, [dec1, dec2]);
+    assert.equal(tabs.indexOf("tomorrow"), -1);
     board.store.set("hkg_fb_filters", JSON.stringify({
       date: dec2, dir: "arr", al: "all", kind: "pax"
     }));
@@ -615,7 +625,13 @@ test("clearing yesterday rows does not drop a 22:00–23:59 CX419 order", async 
   const board = await bootBoard({
     cacheToday: today,
     filters: { date: today, dir: "arr", al: "all", kind: "pax" },
-    myOrder: { flights: [yday + "|A|CX419"], times: {}, infos: {}, misc: {}, on: true },
+    myOrder: {
+      flights: [yday + "|A|CX419"],
+      times: { [yday + "||CX419"]: ["22:40"] },
+      infos: {},
+      misc: {},
+      on: true
+    },
     rows: [stub]
   }, clock);
   try {
