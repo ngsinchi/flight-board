@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- board-rev 97 -->
+<!-- board-rev 98 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#386d75">
@@ -508,9 +508,10 @@
 <footer>
   只顯示航班號開頭為 CX、LH、LD、LX、3S、NH、C6、MS、6E、CK、MU 嘅航班（3S 只包括貨機）。有方括號嘅 codeshare 班號唔顯示。入口喺實際抵達（ATA）90 分鐘後隱藏，離港喺實際起飛 1 小時後隱藏。
 </footer>
+<script src="board-picks.js"></script>
 <script>
 const AIRLINES = ["CX","LH","LD","LX","3S","NH","C6","MS","6E","CK","MU"];
-const APP_VER = "2026-11-19-merge-protect";
+const APP_VER = "2026-12-01-hidden-picks";
 let ROWS = [];
 const state = { date: "today", dir: "arr", al: "all", kind: "pax", q: "", onlyPicked: false, myOrderOn: false };
 const FILTER_STORE = "hkg_fb_filters";
@@ -742,9 +743,9 @@ function dropMyOrderPick(date, dir, flight) {
     });
   }
 }
-function setMyOrderFromPicks() {
+function setMyOrderFromPicks(keys) {
   const picks = [];
-  [...selected].forEach(k => {
+  (keys || [...selected]).forEach(k => {
     const parts = String(k).split("|");
     if (parts.length < 3) return;
     const date = parts[0], dir = parts[1], flight = parts.slice(2).join("|");
@@ -963,8 +964,10 @@ function picksFromMyOrder() {
   });
   return keys;
 }
-function removeSelectedFlights() {
+function removePickKeys(keys) {
+  const drop = new Set((keys || []).map(String));
   [...selected].forEach(k => {
+    if (!drop.has(k)) return;
     const parts = String(k).split("|");
     if (parts.length >= 3) {
       const date = parts[0], dir = parts[1], flight = parts.slice(2).join("|");
@@ -985,6 +988,9 @@ function removeSelectedFlights() {
   });
   if (!hasMyOrderData()) state.myOrderOn = false;
   if (!selected.size) state.onlyPicked = false;
+}
+function removeSelectedFlights() {
+  removePickKeys([...selected]);
 }
 let timer = null;
 let lightTimer = null;
@@ -1096,16 +1102,17 @@ function hiddenByTime(r) {
 
 const DONE_HIDE_STORE = "hkg_fb_done_hidden";
 let doneHidden = new Set();
-try {
-  const savedHide = JSON.parse(localStorage.getItem(DONE_HIDE_STORE) || "[]");
-  if (Array.isArray(savedHide)) {
+function loadDoneHidden() {
+  try {
+    const savedHide = JSON.parse(localStorage.getItem(DONE_HIDE_STORE) || "[]");
+    if (!Array.isArray(savedHide)) return;
     doneHidden = new Set(savedHide.map(k => {
       const parts = String(k || "").split("|");
       if (parts.length < 3) return String(k || "");
       return myOrderKeyFromParts(parts[0], parts[1], parts.slice(2).join("|")) || String(k || "");
     }).filter(Boolean));
-  }
-} catch (e) {}
+  } catch (e) {}
+}
 function saveDoneHidden() {
   try { localStorage.setItem(DONE_HIDE_STORE, JSON.stringify([...doneHidden])); } catch (e) {}
 }
@@ -1350,7 +1357,8 @@ function table(list, dir) {
 }
 function setStatus() {
   const el = document.getElementById("status");
-  const pick = selected.size ? ("已選 " + selected.size + " 班 · ") : "";
+  const n = visiblePickCount();
+  const pick = n ? ("已選 " + n + " 班 · ") : "";
   if (liveOk === true) el.textContent = pick + "已自動更新 · " + lastOk + " · 每 15 分鐘刷新";
   else if (liveOk === false) el.textContent = pick + "未能連來源自動更新，已用快照同手動重新套用隱藏規則 · " + lastOk;
   else el.textContent = pick + "快照模式 · " + lastOk + " · 每 15 分鐘會再套用隱藏規則";
@@ -1374,6 +1382,7 @@ function scheduleRender() {
   });
 }
 function render() {
+  reconcileSelection();
   const sig = filtersSig();
   if (sig !== lastFilterSig) {
     lastFilterSig = sig;
@@ -1411,7 +1420,7 @@ function render() {
   syncEscortButtons();
 }
 function syncPickChrome() {
-  const n = selected.size;
+  const n = visiblePickCount();
   const cm = document.getElementById("btn-clear-myorder");
   const cp = document.getElementById("btn-clear-picks");
   const sm = document.getElementById("btn-save-myorder");
@@ -1474,6 +1483,8 @@ function airlineOf(flight) {
 function normNo(no) { return String(no || "").replace(/\s+/g, "").toUpperCase(); }
 const ICAO = {CX:"CPA",LH:"DLH",LD:"AHK",LX:"SWR","3S":"BOX",NH:"ANA",C6:"MFX",MS:"MSR",CK:"CKK",MU:"CES","6E":"IGO"};
 const ICAO_TO_IATA = {CPA:"CX",DLH:"LH",GEC:"LH",AHK:"LD",DHK:"LD",SWR:"LX",BOX:"3S",ANA:"NH",MFX:"C6",MSR:"MS",CKK:"CK",CES:"MU",IGO:"6E"};
+// flightKey reads ICAO_TO_IATA. Restoring sooner throws, the catch drops every saved Done hide, and those flights stay selected.
+loadDoneHidden();
 function flightKey(no) {
   let s = normNo(no);
   if (!s) return "";
@@ -3070,9 +3081,14 @@ window.addEventListener("focus", maybeRefresh);
   document.addEventListener(ev, markUserActivity, { passive: true });
 });
 document.getElementById("btn-save-myorder").addEventListener("click", () => {
-  if (!selected.size) return;
-  setMyOrderFromPicks();
-  selected.clear();
+  reconcileSelection();
+  const keys = visiblePickKeys();
+  if (!keys.length) {
+    syncPickChrome();
+    return;
+  }
+  setMyOrderFromPicks(keys);
+  keys.forEach(k => selected.delete(k));
   if (!selected.size) state.onlyPicked = false;
   state.myOrderOn = hasMyOrderData();
   savePicks();
@@ -3087,8 +3103,13 @@ document.getElementById("btn-clear-myorder").addEventListener("click", () => {
   render();
 });
 document.getElementById("btn-clear-picks").addEventListener("click", () => {
-  if (!selected.size) return;
-  removeSelectedFlights();
+  reconcileSelection();
+  const keys = visiblePickKeys();
+  if (!keys.length) {
+    syncPickChrome();
+    return;
+  }
+  removePickKeys(keys);
   savePicks();
   saveMyOrder();
   pushServerMyOrder();
@@ -3121,21 +3142,64 @@ function lastTwoLetters(raw) {
   const letters = String(raw || "").toUpperCase().replace(/[^A-Z]/g, "");
   return letters.length >= 2 ? letters.slice(-2) : "";
 }
-function selectedDirFlights(dir) {
-  const out = [];
-  const seen = new Set();
-  ROWS.filter(r => r && r.dir === dir && selected.has(rowKey(r))).sort(rowSort).forEach(r => {
-    const flight = String(r.flight || "").replace(/\s+/g, "").toUpperCase();
-    if (!flight) return;
-    const ymd = dutyYmd(r);
-    const key = (ymd || "") + "|" + dir + "|" + flight;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const standRaw = primaryStand(r.st);
-    const stand = (standRaw && standRaw !== "—" && standRaw !== "-") ? standRaw : "";
-    out.push({ flight, ymd, dir, reg: lastTwoLetters(r.reg), stand });
+function escortFlightFromRow(r) {
+  const flight = String((r && r.flight) || "").replace(/\s+/g, "").toUpperCase();
+  const ymd = dutyYmd(r);
+  const standRaw = primaryStand(r && r.st);
+  const stand = (standRaw && standRaw !== "—" && standRaw !== "-") ? standRaw : "";
+  return { flight: flight, ymd: ymd, dir: (r && r.dir) || "", reg: lastTwoLetters(r && r.reg), stand: stand };
+}
+function pickKeyInScope(k) {
+  const parts = String(k || "").split("|");
+  if (parts.length < 3) return false;
+  const ymd = orderYmd(parts[0]);
+  const dir = parts[1];
+  if (!ymd || !dir) return false;
+  // MyOrder shows both directions and does not apply the date tabs.
+  if (state.myOrderOn && hasMyOrderData()) return true;
+  if (state.dir !== "all" && dir !== state.dir) return false;
+  if (state.date !== "all") {
+    const tabYmd = state.date === "today" ? hkYmd(0) : state.date === "tomorrow" ? hkYmd(1) : state.date;
+    if (ymd !== tabYmd) return false;
+  }
+  return true;
+}
+function selectionKeyDoneHidden(k) {
+  const parts = String(k || "").split("|");
+  if (parts.length < 3) return false;
+  const hk = myOrderKeyFromParts(parts[0], parts[1], parts.slice(2).join("|"));
+  return !!(hk && doneHidden.has(hk));
+}
+function currentPickRows() {
+  return (ROWS || []).filter(Boolean).slice().sort(rowSort).map(r => ({
+    key: rowKey(r),
+    dir: r.dir || "",
+    hidden: isHidden(r),
+    inScope: pickKeyInScope(rowKey(r)),
+    visible: pass(r),
+    flight: escortFlightFromRow(r)
+  }));
+}
+// 2026-12-01: LH796 stayed ticked after ATA+90 and was sent again with CX702.
+function reconcileSelection() {
+  const result = BoardPicks.reconcilePicks([...selected], currentPickRows(), {
+    keyInScope: pickKeyInScope,
+    isDoneHidden: selectionKeyDoneHidden
   });
-  return out;
+  if (!result.dropped.length) return false;
+  selected = new Set(result.keys);
+  if (!selected.size) state.onlyPicked = false;
+  savePicks();
+  return true;
+}
+function visiblePickKeys() {
+  return BoardPicks.visiblePickKeys(currentPickRows(), selected);
+}
+function visiblePickCount() {
+  return visiblePickKeys().length;
+}
+function selectedDirFlights(dir) {
+  return BoardPicks.escortFlights(currentPickRows(), selected, dir);
 }
 let escortFillPending = [];
 let escortFillKind = "";
@@ -3325,6 +3389,7 @@ async function submitEscortSend(action, flights) {
 }
 async function onEscortAction(action, dir) {
   if (doneSending) return;
+  if (reconcileSelection()) render();
   const selectedFlights = selectedDirFlights(dir);
   if (!selectedFlights.length) {
     showDoneToast(dir === "dep" ? "請先剔離港航班。" : "請先剔入口航班。", true);
