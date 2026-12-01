@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- board-rev 98 -->
+<!-- board-rev 99 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#386d75">
@@ -511,7 +511,7 @@
 <script src="board-picks.js"></script>
 <script>
 const AIRLINES = ["CX","LH","LD","LX","3S","NH","C6","MS","6E","CK","MU"];
-const APP_VER = "2026-12-01-hidden-picks";
+const APP_VER = "2026-12-02-board-dates";
 let ROWS = [];
 const state = { date: "today", dir: "arr", al: "all", kind: "pax", q: "", onlyPicked: false, myOrderOn: false };
 const FILTER_STORE = "hkg_fb_filters";
@@ -525,17 +525,21 @@ function saveFilters() {
 function loadFilters() {
   try {
     const o = JSON.parse(localStorage.getItem(FILTER_STORE) || "null");
-    if (!o || typeof o !== "object") return;
-    if (o.date === "today" || o.date === "tomorrow" || o.date === hkYmd(0) || o.date === hkYmd(1)) state.date = (o.date === hkYmd(0) ? "today" : o.date === hkYmd(1) ? "tomorrow" : o.date);
-    if (o.dir === "arr" || o.dir === "dep") state.dir = o.dir;
-    if (Array.isArray(o.al)) {
-      const als = o.al.filter(a => AIRLINES.indexOf(a) >= 0);
-      state.al = (!als.length || als.length === AIRLINES.length) ? "all" : als;
-    } else if (o.al === "all" || AIRLINES.indexOf(o.al) >= 0) state.al = o.al;
-    if (o.kind === "pax" || o.kind === "cargo") state.kind = o.kind;
+    if (o && typeof o === "object") {
+      if (o.date) state.date = o.date;
+      if (o.dir === "arr" || o.dir === "dep") state.dir = o.dir;
+      if (Array.isArray(o.al)) {
+        const als = o.al.filter(a => AIRLINES.indexOf(a) >= 0);
+        state.al = (!als.length || als.length === AIRLINES.length) ? "all" : als;
+      } else if (o.al === "all" || AIRLINES.indexOf(o.al) >= 0) state.al = o.al;
+      if (o.kind === "pax" || o.kind === "cargo") state.kind = o.kind;
+    }
   } catch (e) {}
+  // Pin the open tab to a calendar day. "tomorrow" must not become the next day at 00:00.
+  state.date = canonicalBoardDate(state.date);
 }
 loadFilters();
+saveFilters();
 const PICK_STORE = "hkg-flight-board-picks";
 let selected = new Set();
 try {
@@ -554,7 +558,16 @@ let myOrderMisc = new Map();
 function orderYmd(date) {
   if (date === "today") return hkYmd(0);
   if (date === "tomorrow") return hkYmd(1);
+  if (date === "yesterday") return hkYmd(-1);
   return date || "";
+}
+function canonicalBoardDate(date) {
+  const ymd = orderYmd(date) || hkYmd(0);
+  if (ymd === hkYmd(-1) || ymd === hkYmd(0) || ymd === hkYmd(1)) return ymd;
+  return hkYmd(0);
+}
+function selectedBoardYmd() {
+  return canonicalBoardDate(state.date);
 }
 function normOrderDir(dir) {
   const raw = String(dir || "").trim();
@@ -845,12 +858,19 @@ function flightActualStamp(r) {
   if (!r || !r.atd) return null;
   return actualStamp(r.atd, r);
 }
+const MYORDER_PREV_DAY_EXPIRE_MS = 24 * 60 * 60 * 1000;
 function shouldDropMyOrderFlight(r, now) {
   if (!r) return false;
   if (hiddenByDone(r)) return true;
   const at = flightActualStamp(r);
+  // No official actual, and no new receipt, is not an expiry. A later day's
+  // unoperated stub must not wipe yesterday's order at midnight.
   if (!at) return false;
-  const wait = r.dir === "arr" ? MYORDER_ARR_EXPIRE_MS : r.dir === "dep" ? MYORDER_DEP_EXPIRE_MS : 0;
+  const duty = r.schedYmd || r.ymd || dutyYmd(r);
+  const prevDay = !!(duty && duty < hkYmd(0));
+  const wait = prevDay
+    ? MYORDER_PREV_DAY_EXPIRE_MS
+    : (r.dir === "arr" ? MYORDER_ARR_EXPIRE_MS : r.dir === "dep" ? MYORDER_DEP_EXPIRE_MS : 0);
   if (!wait) return false;
   return now - at.getTime() >= wait;
 }
@@ -1035,6 +1055,10 @@ function parseHms(v) {
   return { h: +m[1], m: +m[2], s: +(m[3] || 0) };
 }
 function hkNow() {
+  try {
+    const custom = typeof boardClock === "function" ? boardClock() : null;
+    if (custom && typeof custom.getTime === "function" && !Number.isNaN(custom.getTime())) return custom;
+  } catch (e) {}
   const fmt = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
@@ -1065,12 +1089,16 @@ function hkYmd(offset) {
   if (!m || m[1] !== hkYmd(0)) ROWS = [];
 })();
 function pruneDutyCache(rows) {
-  const today = hkYmd(0), tomorrow = hkYmd(1);
-  return (rows || []).filter(r => r && (r.ymd === today || r.ymd === tomorrow));
+  const yest = hkYmd(-1), today = hkYmd(0), tomorrow = hkYmd(1);
+  return (rows || []).filter(r => {
+    const ymd = r && (r.ymd || dutyYmd(r));
+    return ymd === yest || ymd === today || ymd === tomorrow;
+  });
 }
 function dutyYmd(r) {
   if (r && r.ymd) return r.ymd;
   if (r && r.date === "tomorrow") return hkYmd(1);
+  if (r && r.date === "yesterday") return hkYmd(-1);
   if (r && /^\d{4}-\d{2}-\d{2}$/.test(r.date || "")) return r.date;
   return hkYmd(0);
 }
@@ -1236,7 +1264,7 @@ function pass(r) {
   }
   if (state.myOrderOn && hasMyOrderData()) return myOrderHas(r);
   if (state.date !== "all") {
-    const tabYmd = state.date === "today" ? hkYmd(0) : state.date === "tomorrow" ? hkYmd(1) : state.date;
+    const tabYmd = selectedBoardYmd();
     const rowYmd = r.ymd || dutyYmd(r);
     if (rowYmd !== tabYmd) return false;
   }
@@ -1275,7 +1303,8 @@ function renderSeg(id, key, opts) {
   el.querySelectorAll("button").forEach(btn => {
     btn.addEventListener("click", () => {
       if (state.myOrderOn) { state.myOrderOn = false; saveMyOrder(); }
-      state[key] = btn.getAttribute("data-val");
+      const val = btn.getAttribute("data-val");
+      state[key] = key === "date" ? canonicalBoardDate(val) : val;
       saveFilters();
       render();
     });
@@ -1365,7 +1394,7 @@ function setStatus() {
 }
 function filtersSig() {
   return [
-    state.date, state.dir, JSON.stringify(state.al), state.kind,
+    hkYmd(0), state.date, state.dir, JSON.stringify(state.al), state.kind,
     state.myOrderOn ? "1" : "0",
     hasMyOrderData() ? "1" : "0",
     String(visibleMyOrderCount()),
@@ -1684,10 +1713,7 @@ function dateTabLabel(df) {
   return String(+m[2]) + months[+m[1] - 1];
 }
 function dateTabs() {
-  return [
-    ["today", dateTabLabel("today")],
-    ["tomorrow", dateTabLabel("tomorrow")]
-  ];
+  return [hkYmd(-1), hkYmd(0), hkYmd(1)].map(ymd => [ymd, dateTabLabel(ymd)]);
 }
 function flightKeyBase(no) {
   return flightKey(no).replace(/D$/i, "");
@@ -2538,7 +2564,7 @@ function keepActuals(prevRows, nextRows, dropOrphans) {
   // After a complete FV+HKIA refresh, do not re-append cache-only leftovers
   // (e.g. stale day-delay D rows). HKIA today already returns previous-date
   // delayed blocks, so genuine next-day delays come from the fresh merge.
-  if (dropOrphans) return out;
+  if (dropOrphans) return keepYesterdayRows(prevRows, out);
   const seen = new Set(out.map(r => rowKey(r)));
   (prevRows || []).forEach(p => {
     const fixed = applyDayDelay(Object.assign({}, p));
@@ -2550,6 +2576,20 @@ function keepActuals(prevRows, nextRows, dropOrphans) {
     if (hiddenByTime(p)) return;
     out.push(Object.assign({}, p));
     seen.add(rowKey(p));
+  });
+  return keepYesterdayRows(prevRows, out);
+}
+function keepYesterdayRows(prevRows, out) {
+  const yest = hkYmd(-1);
+  const seen = new Set((out || []).map(r => rowKey(r)));
+  (prevRows || []).forEach(p => {
+    if (!p) return;
+    const ymd = p.ymd || dutyYmd(p);
+    if (ymd !== yest) return;
+    const k = rowKey(p);
+    if (seen.has(k)) return;
+    out.push(Object.assign({}, p));
+    seen.add(k);
   });
   return out;
 }
@@ -2581,7 +2621,7 @@ function rowsFromHkiaBatch(data) {
   return out;
 }
 async function loadHkiaRows(onPart) {
-  const days = [hkYmd(0), hkYmd(1)];
+  const days = [hkYmd(0), hkYmd(1), hkYmd(-1)];
   try {
     const data = await fetchJson("/api/hkia-batch?dates=" + days.join(","), { headers: { "Accept": "application/json" } }, 15000);
     const all = rowsFromHkiaBatch(data);
@@ -2590,7 +2630,7 @@ async function loadHkiaRows(onPart) {
   } catch (e) {}
   const first = await fetchHkiaDays([days[0]]);
   if (onPart && first.ok.length) onPart(first.ok);
-  const later = await fetchHkiaDays([days[1]]);
+  const later = await fetchHkiaDays([days[1], days[2]]);
   const all = first.ok.concat(later.ok);
   if (onPart && later.ok.length) onPart(all);
   if (first.failed && later.failed) throw new Error("hkia failed");
@@ -2682,7 +2722,8 @@ const ROW_STORE = "hkg_fb_rows_v5";
 function restoreRowCache() {
   try {
     const o = JSON.parse(localStorage.getItem(ROW_STORE) || "null");
-    if (!o || !Array.isArray(o.rows) || !o.rows.length || o.today !== hkYmd(0)) return;
+    if (!o || !Array.isArray(o.rows) || !o.rows.length) return;
+    if (o.today !== hkYmd(0) && o.today !== hkYmd(-1)) return;
     const rows = pruneDutyCache(o.rows);
     if (!rows.length) return;
     ROWS = rows;
@@ -3159,8 +3200,7 @@ function pickKeyInScope(k) {
   if (state.myOrderOn && hasMyOrderData()) return true;
   if (state.dir !== "all" && dir !== state.dir) return false;
   if (state.date !== "all") {
-    const tabYmd = state.date === "today" ? hkYmd(0) : state.date === "tomorrow" ? hkYmd(1) : state.date;
-    if (ymd !== tabYmd) return false;
+    if (ymd !== selectedBoardYmd()) return false;
   }
   return true;
 }

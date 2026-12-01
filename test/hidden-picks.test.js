@@ -155,7 +155,7 @@ function jsonResponse(data, status) {
   };
 }
 
-async function bootBoard(seed) {
+async function bootBoard(seed, clock) {
   const store = new Map();
   const posts = [];
   const timers = new Set();
@@ -172,6 +172,7 @@ async function bootBoard(seed) {
         rows: seed.rows
       }));
     }
+    if (seed.myOrder) store.set("hkg_fb_myorder", JSON.stringify(seed.myOrder));
   }
   const document = {
     readyState: "complete",
@@ -236,6 +237,7 @@ async function bootBoard(seed) {
       intervals.delete(id);
       clearInterval(id);
     },
+    boardClock: clock ? (() => clock.now) : undefined,
     requestAnimationFrame() { return 0; },
     cancelAnimationFrame() {},
     addEventListener() {},
@@ -260,6 +262,16 @@ async function bootBoard(seed) {
     onEscortAction: sandbox.onEscortAction,
     selectedDirFlights: sandbox.selectedDirFlights,
     visiblePickCount: sandbox.visiblePickCount,
+    loadFilters: sandbox.loadFilters,
+    selectedBoardYmd: sandbox.selectedBoardYmd,
+    dateTabs: sandbox.dateTabs,
+    hkNow: sandbox.hkNow,
+    applyDayDelay: sandbox.applyDayDelay,
+    shouldDropMyOrderFlight: sandbox.shouldDropMyOrderFlight,
+    pruneExpiredMyOrder: sandbox.pruneExpiredMyOrder,
+    pruneDutyCache: sandbox.pruneDutyCache,
+    myOrderHas: sandbox.myOrderHas,
+    keepActuals: sandbox.keepActuals,
     posts,
     store,
     el(id) { return ids.get(id); },
@@ -421,6 +433,139 @@ test("departure board drops an ATD-hidden flight and an arrival pick", async () 
     assert.equal(board.posts.length, 2);
     assert.deepEqual(board.posts.map(p => p.action), ["go", "done"]);
     for (const post of board.posts) assert.deepEqual(names(post.flights), ["CX500"]);
+  } finally {
+    board.dispose();
+  }
+});
+
+test("selecting tomorrow stays on that calendar day after midnight", async () => {
+  const clock = { now: new Date("2026-12-01T22:00:00+08:00") };
+  const board = await bootBoard({
+    filters: { date: "today", dir: "arr", al: "all", kind: "pax" }
+  }, clock);
+  try {
+    const dec1 = board.hkYmd(0);
+    const dec2 = board.hkYmd(1);
+    assert.equal(dec1, "2026-12-01");
+    assert.equal(dec2, "2026-12-02");
+    const tabs = JSON.parse(JSON.stringify(board.dateTabs().map(tab => tab[0])));
+    assert.deepEqual(tabs, [board.hkYmd(-1), dec1, dec2]);
+    board.store.set("hkg_fb_filters", JSON.stringify({
+      date: dec2, dir: "arr", al: "all", kind: "pax"
+    }));
+    board.loadFilters();
+    assert.equal(board.selectedBoardYmd(), dec2);
+    clock.now = new Date("2026-12-02T00:01:00+08:00");
+    board.loadFilters();
+    assert.equal(board.hkYmd(0), dec2);
+    assert.equal(board.hkYmd(1), "2026-12-03");
+    assert.equal(board.selectedBoardYmd(), dec2);
+  } finally {
+    board.dispose();
+  }
+});
+
+test("early-arrival MU725 stays on its scheduled day", async () => {
+  const clock = { now: new Date("2026-12-02T00:01:00+08:00") };
+  const board = await bootBoard(null, clock);
+  try {
+    assert.equal(board.hkYmd(0), "2026-12-02");
+    const kept = JSON.parse(JSON.stringify(board.applyDayDelay({
+      flight: "MU725",
+      dir: "arr",
+      al: "MU",
+      t: "J",
+      ymd: "2026-12-02",
+      schedYmd: "2026-12-02",
+      opYmd: "2026-12-01",
+      date: "2026-12-02",
+      std: "00:15",
+      etd: "",
+      atd: "23:59",
+      st: "N142",
+      status: "At gate",
+      src: "HKIA",
+      route: "PVG"
+    })));
+    assert.equal(kept.ymd, "2026-12-02");
+    assert.equal(kept.schedYmd, "2026-12-02");
+    assert.equal(kept.flight, "MU725");
+    assert.equal(kept.atd, "23:59");
+    assert.equal(kept.st, "N142");
+    assert.equal(kept.dayDelay || false, false);
+    assert.equal(board.isHidden(kept), false);
+  } finally {
+    board.dispose();
+  }
+});
+
+test("yesterday CX419 MyOrder survives midnight without a new receipt", async () => {
+  const clock = { now: new Date("2026-12-02T00:21:00+08:00") };
+  const probe = await bootBoard(null, clock);
+  const today = probe.hkYmd(0);
+  const yday = probe.hkYmd(-1);
+  probe.dispose();
+  assert.equal(today, "2026-12-02");
+  assert.equal(yday, "2026-12-01");
+  const arrived = boardRow({
+    flight: "CX419",
+    dir: "arr",
+    al: "CX",
+    ymd: yday,
+    schedYmd: yday,
+    std: "22:40",
+    atd: "23:52",
+    st: "N36",
+    status: "At gate",
+    src: "HKIA",
+    route: "ICN"
+  });
+  const stub = boardRow({
+    flight: "CX419",
+    dir: "arr",
+    al: "CX",
+    ymd: today,
+    schedYmd: today,
+    std: "22:40",
+    atd: "",
+    etd: "",
+    st: "",
+    status: "",
+    src: "HKIA",
+    route: "ICN"
+  });
+  const board = await bootBoard({
+    cacheToday: today,
+    filters: { date: yday, dir: "arr", al: "all", kind: "pax" },
+    myOrder: {
+      flights: [yday + "|A|CX419"],
+      times: {},
+      infos: {},
+      misc: {},
+      on: false
+    },
+    rows: [arrived, stub]
+  }, clock);
+  try {
+    board.restoreRowCache();
+    const now = board.hkNow().getTime();
+    assert.equal(board.isHidden(arrived), false);
+    assert.equal(board.shouldDropMyOrderFlight(arrived, now), false);
+    assert.equal(board.shouldDropMyOrderFlight(stub, now), false);
+    assert.equal(board.pruneExpiredMyOrder(), false);
+    assert.equal(board.myOrderHas(arrived), true);
+    assert.equal(board.myOrderHas(stub), false);
+    assert.equal(board.pass(arrived), true);
+    assert.equal(board.pass(stub), false);
+    const kept = JSON.parse(JSON.stringify(board.pruneDutyCache([arrived, stub])));
+    assert.deepEqual(kept.map(r => r.ymd + "|" + (r.atd || "")), [yday + "|23:52", today + "|"]);
+    const merged = JSON.parse(JSON.stringify(board.keepActuals([arrived], [stub], true)));
+    const still = merged.find(r => r.ymd === yday && r.flight === "CX419");
+    assert.ok(still);
+    assert.equal(still.atd, "23:52");
+    assert.equal(still.st, "N36");
+    const stale = Object.assign({}, arrived, { opYmd: "2026-11-30" });
+    assert.equal(board.shouldDropMyOrderFlight(stale, now), true);
   } finally {
     board.dispose();
   }
