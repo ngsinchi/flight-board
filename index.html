@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- board-rev 142 -->
+<!-- board-rev 143 -->
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#386d75">
 <meta name="application-name" content="專用航班板">
 <meta name="mobile-web-app-capable" content="yes">
@@ -355,8 +355,8 @@
     font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
     width: 8.5em; min-width: 0; flex: 0 0 auto;
   }
-  main { padding: 12px 16px 32px; }
-  section { margin-bottom: 22px; }
+  main { padding: 12px 16px 32px; max-width: 100%; min-width: 0; }
+  section { margin-bottom: 22px; max-width: 100%; min-width: 0; }
   h2 { font-size: 15px; margin: 0 0 8px; color: var(--head); }
   h2.sec-title {
     display: flex;
@@ -506,6 +506,12 @@
     overscroll-behavior-y: auto;
     touch-action: auto;
     background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    max-width: 100%;
+    min-width: 0;
+    /* The wide nowrap table must scroll inside the card. Without inline-size
+       containment its min-content width becomes the page width and a focused
+       input pans the whole board sideways. */
+    contain: inline-size;
   }
   .table-wrap table, .table-wrap tbody, .table-wrap td, .table-wrap th {
     touch-action: auto;
@@ -553,14 +559,18 @@
     white-space: nowrap;
     min-width: 4.8em;
   }
-  #done-reg-card .reg-list { margin: 4px 0 8px; }
+  #done-reg-card .reg-list { margin: 4px 0 8px; max-width: 100%; }
   #done-reg-card .reg-row {
     display: flex; align-items: center; gap: 10px; margin: 8px 0;
+    min-width: 0; max-width: 100%;
   }
-  #done-reg-card .reg-row .flight { font-weight: 600; min-width: 5.5em; }
+  #done-reg-card .reg-row .flight { font-weight: 600; min-width: 0; flex: 0 1 auto; }
   #done-reg-card .reg-row input {
-    width: 4.5em; text-align: center; text-transform: uppercase;
+    width: 5.5em; max-width: 46%; flex: 0 0 auto;
+    min-height: 44px;
+    text-align: center; text-transform: uppercase;
     letter-spacing: .12em; font-weight: 600;
+    font-size: 16px;
   }
   #escort-confirm-card .reg-list {
     margin: 4px 0 8px; max-height: min(56dvh, 420px); overflow: auto;
@@ -678,23 +688,29 @@
     pointer-events: auto;
     align-items: flex-start;
     justify-content: center;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
     overflow-y: auto;
+    overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     padding: max(12px, env(safe-area-inset-top, 0px)) 12px max(16px, env(safe-area-inset-bottom, 0px));
   }
   .auth-card {
-    width: 100%; max-width: 380px;
+    width: 100%; max-width: min(380px, 100%);
+    min-width: 0;
     background: #fff; border: 1px solid var(--line);
     border-radius: 12px; padding: 22px 20px 18px;
     box-shadow: 0 8px 24px rgba(36, 84, 92, .08);
   }
-  #modal-mask .auth-card { max-width: 520px; }
+  #modal-mask .auth-card { max-width: min(520px, 100%); }
   .auth-card h1, .auth-card h2 { font-size: 18px; margin: 0 0 6px; color: var(--head); }
   .auth-note { color: var(--muted); font-size: 12px; margin: 0 0 14px; }
   .auth-card label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
   .auth-card input[type="text"],
   .auth-card input[type="password"] {
-    width: 100%; font: inherit; padding: 8px 10px;
+    width: 100%; max-width: 100%;
+    font: inherit; font-size: 16px; padding: 8px 10px;
     border: 1px solid var(--line); border-radius: 8px;
   }
   .auth-check { display: flex; align-items: center; gap: 8px; margin: 12px 0 4px; font-size: 13px; }
@@ -702,8 +718,25 @@
     appearance: none; border: 0; background: var(--accent); color: #fff;
     border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer;
   }
-  .auth-card button[type="submit"] { width: 100%; margin-top: 12px; }
-  .auth-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+  /* Full width only for a submit that is the card itself (login).
+     A submit inside .auth-actions used to be width:100% as well, so its
+     min-content sat beside 取消 and the row was wider than the phone.
+     Focusing the field then panned the fixed card and the board. */
+  .auth-card > button[type="submit"] { width: 100%; margin-top: 12px; }
+  .auth-actions {
+    display: flex; flex-wrap: nowrap; gap: 8px; justify-content: flex-end;
+    align-items: stretch;
+    width: 100%; max-width: 100%; min-width: 0;
+    margin-top: 14px;
+  }
+  .auth-actions button {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    margin-top: 0;
+    min-height: 44px;
+  }
   .auth-actions button.secondary { background: #fff; color: var(--text); border: 1px solid var(--line); }
   .auth-err { color: var(--bad); font-size: 13px; min-height: 1.2em; margin: 8px 0 0; }
   body.maintenance #login-form { display: none !important; }
@@ -795,15 +828,17 @@
   .stats-table th { color: var(--muted); font-size: 12px; }
 
   html {
-    overflow-x: hidden;
+    overflow-x: clip;
     overflow-y: auto;
+    max-width: 100%;
     overscroll-behavior-x: none;
     overscroll-behavior-y: none;
     overflow-anchor: none;
   }
   body {
-    overflow-x: hidden;
+    overflow-x: clip;
     overflow-y: visible;
+    max-width: 100%;
     overflow-anchor: none;
   }
 </style>
@@ -1006,10 +1041,23 @@
     <div class="table-wrap" id="box-arr"></div>
   </section>
 </main>
-<script src="/board-picks.js?v=142"></script>
+<script src="/board-picks.js?v=143"></script>
 <script>
 const AIRLINES = ["CX","LH","LD","LX","3S","NH","C6","MS","6E","CK","MU"];
-const APP_VER = "2026-12-02-board-142";
+const APP_VER = "2026-12-03-board-143";
+// Created once, before any startup date normalisation. Building a new
+// DateTimeFormat per flight made a cold Done tap spend seconds in Intl and
+// Android Chrome showed 網頁沒有回應.
+const HK_PARTS_FMT = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+});
+const HK_YMD_FMT = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit"
+});
+const HK_HM_FMT = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Hong_Kong", hour: "2-digit", minute: "2-digit", hour12: false
+});
 const MAINTENANCE_MODE = false;
 const MAINTENANCE_BYPASS_STAFF_ID = "1000741";
 
@@ -1022,12 +1070,17 @@ function bumpViewData() {
   pickRowsCache = null;
   pickRowsCacheSig = "";
   visMyOrderCountCache = { sig: "", n: 0 };
+  rowByKey = new Map();
+  hasMyOrderDataCache = { sig: "", val: false };
 }
 let listsCache = null;
 let listsCacheSig = "";
 let pickRowsCache = null;
 let pickRowsCacheSig = "";
 let visMyOrderCountCache = { sig: "", n: 0 };
+let rowByKey = new Map();
+let hasMyOrderDataCache = { sig: "", val: false };
+let renderDeferredForModal = false;
 const state = {
   date: "today",
   dates: null,
@@ -1528,13 +1581,27 @@ function hasMiscItems() {
   return false;
 }
 function hasMyOrderData() {
-  if (hasMiscItems()) return true;
-  const now = hkNow().getTime();
-  for (const k of myOrder) {
-    const r = rowForStoredOrderKey(k);
-    if (r && !shouldDropMyOrderFlight(r, now)) return true;
+  const sig = [
+    viewDataGen,
+    myOrder.size,
+    myOrderMisc.size,
+    doneHidden.size,
+    (ROWS && ROWS.length) || 0,
+    state.myOrderOn ? 1 : 0,
+    Math.floor(Date.now() / 15000)
+  ].join("|");
+  if (hasMyOrderDataCache.sig === sig) return hasMyOrderDataCache.val;
+  let val = false;
+  if (hasMiscItems()) val = true;
+  else {
+    const now = hkNow().getTime();
+    for (const k of myOrder) {
+      const r = rowForStoredOrderKey(k);
+      if (r && !shouldDropMyOrderFlight(r, now)) { val = true; break; }
+    }
   }
-  return false;
+  hasMyOrderDataCache = { sig: sig, val: val };
+  return val;
 }
 function miscItemsForDate(ymd) {
   return visibleMiscItems((ymd && myOrderMisc.get(ymd)) || []).map(miscItemText);
@@ -1597,11 +1664,13 @@ function writtenTimeOf(r) {
   }
   return "";
 }
-function hkYmdAt(ms) {
-  const d = new Date(ms);
-  const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" });
+function hkFmtParts(d, fmt) {
   const p = {};
   for (const x of fmt.formatToParts(d)) p[x.type] = x.value;
+  return p;
+}
+function hkYmdAt(ms) {
+  const p = hkFmtParts(new Date(ms), HK_YMD_FMT);
   return p.year + "-" + p.month + "-" + p.day;
 }
 function orderSchedStamp(r, now) {
@@ -1910,12 +1979,7 @@ function hkNow() {
     const custom = typeof boardClock === "function" ? boardClock() : null;
     if (custom && typeof custom.getTime === "function" && !Number.isNaN(custom.getTime())) return custom;
   } catch (e) {}
-  const fmt = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
-  });
-  const p = {};
-  for (const x of fmt.formatToParts(new Date())) p[x.type] = x.value;
+  const p = hkFmtParts(new Date(), HK_PARTS_FMT);
   return new Date(p.year + "-" + p.month + "-" + p.day + "T" + p.hour + ":" + p.minute + ":" + p.second + "+08:00");
 }
 function asHkDate(now) {
@@ -1936,21 +2000,13 @@ function asHkTime(now) {
   return asHkDate(now).getTime();
 }
 function fmtHk(d) {
-  const fmt = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
-  });
-  const p = {};
-  for (const x of fmt.formatToParts(d)) p[x.type] = x.value;
+  const p = hkFmtParts(d, HK_PARTS_FMT);
   return p.year + "-" + p.month + "-" + p.day + " " + p.hour + ":" + p.minute + ":" + p.second + " 香港時間";
 }
 function hkYmd(offset) {
   const d = new Date(hkNow().getTime());
   d.setDate(d.getDate() + (offset || 0));
-  const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" });
-  const p = {};
-  for (const x of fmt.formatToParts(d)) p[x.type] = x.value;
-  return p.year + "-" + p.month + "-" + p.day;
+  return hkYmdAt(d.getTime());
 }
 (function discardStaleSnapshot() {
   const m = String(lastOk).match(/^(\d{4}-\d{2}-\d{2})/);
@@ -2992,7 +3048,33 @@ function boardViewLists() {
     depList: filled.depList
   };
   listsCacheSig = sig;
+  rowByKey = new Map();
+  rememberRowIndex(listsCache.arrList);
+  rememberRowIndex(listsCache.depList);
   return listsCache;
+}
+function rememberRowIndex(list) {
+  (list || []).forEach(r => {
+    if (!r) return;
+    const k = rowKey(r);
+    if (k) rowByKey.set(k, r);
+  });
+}
+function rowForEscortKey(key) {
+  if (!key) return null;
+  const hit = rowByKey && rowByKey.get(key);
+  if (hit) return hit;
+  // Prefer the raw list. listedViewRows() filters every flight and used to
+  // block the Done tap for seconds before the fill card could paint.
+  let row = null;
+  try { row = (ROWS || []).find(r => rowKey(r) === key); } catch (err) {}
+  if (row) return row;
+  try { row = (listedViewRows() || []).find(r => rowKey(r) === key); } catch (err) {}
+  return row || null;
+}
+function doneRegModalOpen() {
+  const card = document.getElementById("done-reg-card");
+  return !!(card && !card.hidden);
 }
 function listedViewRows() {
   const lists = boardViewLists();
@@ -3000,6 +3082,12 @@ function listedViewRows() {
 }
 let lastTableFp = "";
 function render() {
+  if (doneRegModalOpen()) {
+    // A live refresh must not rebuild the wide table while the keyboard is
+    // open. That rewrite was what made typing feel stuck.
+    renderDeferredForModal = true;
+    return;
+  }
   try { reconcileSelection(); } catch (e) {}
   const dateTabOpts = activeDateTabs();
   const sig = filtersSig();
@@ -3469,11 +3557,7 @@ function onRowEscortClick(e) {
   const dir = btn.getAttribute("data-dir");
   const key = btn.getAttribute("data-key");
   if (!act || !dir || !key) return;
-  let row = null;
-  try { row = (listedViewRows() || []).find(r => rowKey(r) === key); } catch (err) {}
-  if (!row) {
-    try { row = (ROWS || []).find(r => rowKey(r) === key); } catch (err) {}
-  }
+  const row = rowForEscortKey(key);
   if (!row) return;
   Promise.resolve(onEscortAction(act, dir, [escortFlightFromRow(row)])).catch(err => {
     showDoneToast((err && err.message) || "發出失敗", true);
@@ -4055,10 +4139,48 @@ function fr24Path() {
   return "https://api.flightradar24.com/common/v1/airport.json";
 }
 function hkYmdOf(d) {
-  const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" });
-  const p = {};
-  for (const x of fmt.formatToParts(d)) p[x.type] = x.value;
-  return p.year + "-" + p.month + "-" + p.day;
+  return hkYmdAt(d.getTime());
+}
+function sanitizeFillInput(raw, kind) {
+  const s = String(raw || "");
+  if (kind === "stand") return s.replace(/\D/g, "").slice(0, 3);
+  return s.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2);
+}
+function bindFillInput(inp, kind) {
+  if (!inp || !inp.addEventListener) return;
+  let composing = false;
+  const apply = () => {
+    const next = sanitizeFillInput(inp.value, kind);
+    if (next === inp.value) return;
+    const at = inp.selectionStart;
+    inp.value = next;
+    const pos = Math.min(next.length, at == null ? next.length : at);
+    try { inp.setSelectionRange(pos, pos); } catch (err) {}
+  };
+  inp.addEventListener("compositionstart", () => { composing = true; });
+  inp.addEventListener("compositionend", () => { composing = false; apply(); });
+  inp.addEventListener("input", () => { if (!composing) apply(); });
+}
+let fillFocusRaf = 0;
+function focusFillInputSoon(list) {
+  if (fillFocusRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(fillFocusRaf);
+  const run = () => {
+    fillFocusRaf = 0;
+    if (!doneRegModalOpen()) return;
+    const input = (list && list.querySelector && (
+      list.querySelector(".done-reg-input[value='']") || list.querySelector(".done-reg-input")
+    )) || null;
+    if (!input || !input.focus || (input.isConnected === false)) return;
+    try { input.focus({ preventScroll: true }); }
+    catch (err) { try { input.focus(); } catch (e2) {} }
+  };
+  // Leave the pointer handler first so Android can paint the card before the
+  // keyboard opens. Focusing inside the tap pans a position:fixed mask.
+  if (typeof requestAnimationFrame === "function") {
+    fillFocusRaf = requestAnimationFrame(() => { fillFocusRaf = requestAnimationFrame(run); });
+  } else {
+    setTimeout(run, 0);
+  }
 }
 let fr24RegMap = {};
 let fr24ActualMap = {};
@@ -4068,8 +4190,7 @@ let fr24MapDay = "";
 function hmFromUnix(ts) {
   if (!ts) return "";
   const d = new Date((ts > 1e12 ? ts : ts * 1000));
-  const p = {};
-  for (const x of new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(d)) p[x.type] = x.value;
+  const p = hkFmtParts(d, HK_HM_FMT);
   return (p.hour && p.minute) ? (p.hour + ":" + p.minute) : "";
 }
 function ingestActuals(map, dir, flight, ymd, atd) {
@@ -4905,7 +5026,7 @@ function paintNow(fvRows, hkRows, regs) {
   liveOk = true;
   scheduleSaveRowCache(ROWS);
   pruneExpiredMyOrder();
-  render();
+  scheduleRender();
 }
 
 let liveUiTimer = 0;
@@ -5313,16 +5434,11 @@ bindActivate(document.getElementById("btn-clear-picks"), () => {
 document.querySelectorAll("[data-escort-act]").forEach(el => {
   bindActivate(el, () => {
     if (document.activeElement === el) el.blur();
-    try { pinView(); } catch (e) {}
-    try {
-      const act = el.getAttribute("data-escort-act");
-      const dir = el.getAttribute("data-dir");
-      Promise.resolve(onEscortAction(act, dir)).catch(err => {
-        showDoneToast((err && err.message) || "發出失敗", true);
-      });
-    } finally {
-      try { unpinView(); } catch (e) {}
-    }
+    const act = el.getAttribute("data-escort-act");
+    const dir = el.getAttribute("data-dir");
+    Promise.resolve(onEscortAction(act, dir)).catch(err => {
+      showDoneToast((err && err.message) || "發出失敗", true);
+    });
   }, "escort:" + (el.getAttribute("data-escort-act") || "") + ":" + (el.getAttribute("data-dir") || ""));
 });
 const CF_BOARD = "https://hkg-flight-board-55m.pages.dev";
@@ -5471,22 +5587,17 @@ function openEscortFillModal(kind, flights) {
     const max = isStand ? 3 : 2;
     const mode = isStand ? "numeric" : "text";
     const label = isStand ? "停機位" : "最後兩個英文字";
+    const cap = isStand ? "off" : "characters";
     return `<div class="reg-row"><span class="flight">${esc(f.flight)}</span>` +
-      `<input class="done-reg-input" data-i="${i}" data-flight="${esc(f.flight)}" type="text" maxlength="${max}" inputmode="${mode}" autocomplete="off" spellcheck="false" value="${val}" aria-label="${esc(f.flight)} ${label}"></div>`;
+      `<input class="done-reg-input" data-i="${i}" data-flight="${esc(f.flight)}" type="text" maxlength="${max}" inputmode="${mode}" autocomplete="off" autocorrect="off" autocapitalize="${cap}" spellcheck="false" enterkeyhint="done" value="${val}" aria-label="${esc(f.flight)} ${label}"></div>`;
   }).join("");
   document.getElementById("pw-form").hidden = true;
   document.getElementById("stats-card").hidden = true;
   hideEscortConfirmCard();
   document.getElementById("done-reg-card").hidden = false;
   syncModalMask();
-  const firstEmpty = list.querySelector(".done-reg-input:not([value]), .done-reg-input[value='']") || list.querySelector(".done-reg-input");
-  if (firstEmpty) firstEmpty.focus();
-  list.querySelectorAll(".done-reg-input").forEach(inp => {
-    inp.addEventListener("input", () => {
-      if (isStand) inp.value = inp.value.replace(/\D/g, "").slice(0, 3);
-      else inp.value = inp.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2);
-    });
-  });
+  list.querySelectorAll(".done-reg-input").forEach(inp => bindFillInput(inp, isStand ? "stand" : "reg"));
+  focusFillInputSoon(list);
 }
 let doneToastTimer = 0;
 function showDoneToast(msg, isErr) {
@@ -5768,8 +5879,8 @@ async function submitEscortSend(action, flights) {
   doneSending = true;
   setEscortButtonsDisabled(true);
   rememberEscortLocks(action, flights);
-  try { render(); } catch (e) {}
   showDoneToast("正在覆去 Escort…");
+  scheduleRender();
   let jobId = null;
   let accepted = flights;
   try {
@@ -5789,14 +5900,14 @@ async function submitEscortSend(action, flights) {
     lastEscortAt = Date.now();
     if (action === "done") {
       rememberDoneFlights(accepted);
-      render();
+      scheduleRender();
       showDoneToast("已從列表拿走，大約幾秒內會出現喺 Escort。");
     } else {
       showDoneToast("已交出去，大約幾秒內會出現喺 Escort。");
     }
   } catch (e) {
     unlockEscortLocks(action, flights);
-    try { render(); } catch (e2) {}
+    scheduleRender();
     showDoneToast((e && e.message) || "發出失敗", true);
     return;
   } finally {
@@ -5813,7 +5924,7 @@ async function submitEscortSend(action, flights) {
         const days = rememberDoneFlights(doneFlights);
         await persistPrunedMyOrder(days);
         await pullServerMyOrder();
-        render();
+        scheduleRender();
       }
       showDoneToast("已覆去 Escort。");
     } else {
@@ -5996,6 +6107,10 @@ function syncModalMask() {
   mask.hidden = !open;
   mask.inert = !open;
   mask.setAttribute("aria-hidden", open ? "false" : "true");
+  if (renderDeferredForModal && !doneRegModalOpen()) {
+    renderDeferredForModal = false;
+    scheduleRender();
+  }
 }
 function setLoginGateOpen(open) {
   const gate = document.getElementById("login-gate");
@@ -6073,13 +6188,25 @@ async function onEscortAction(action, dir, given) {
     showDoneToast("正在發出，請等陣。");
     return;
   }
-  if (reconcileSelection()) render();
   const isRow = Array.isArray(given);
+  // A row Done already has its flight. Open the fill card before any board
+  // scan or redraw. The scan (reconcile + selectedDirFlights) was synchronous
+  // inside the pointer handler and froze Android Chrome.
+  if (isRow) {
+    const flights = escortReadyFlights(action, dir, given);
+    if (!flights.length) {
+      const hint = (given[0] && nextEscortLabel(given[0], dir)) || (dir === "arr" ? "下一步：SBY" : "下一步：GO");
+      showDoneToast(hint + "，未可以跳去呢個動作。", true);
+      return;
+    }
+    if (!maybeFillThenSend(action, dir, flights)) return;
+    await submitEscortSend(action, flights);
+    return;
+  }
+  if (reconcileSelection()) scheduleRender();
   const selectedFlights = selectedDirFlights(dir);
   let flights;
-  if (isRow) {
-    flights = escortReadyFlights(action, dir, given);
-  } else if (isBulkEscortAction(action, dir)) {
+  if (isBulkEscortAction(action, dir)) {
     flights = topBulkFlights(action, dir);
   } else {
     flights = escortReadyFlights(action, dir, selectedFlights);
