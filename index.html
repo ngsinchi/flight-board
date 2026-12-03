@@ -3943,31 +3943,46 @@ function dateTabLabel(df) {
   const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
   return String(+m[2]) + months[+m[1] - 1];
 }
+function yesterdayOrderKeepsChip(now) {
+  // Yesterday stays only while MyOrder or misc still has something that has
+  // not expired, including a 22:00–23:59 arrival waiting for Done.
+  // A date left enabled in saved filters is not a reason to keep the chip.
+  const yest = hkYmd(-1);
+  const ts = asHkTime(now);
+  for (const k of myOrder) {
+    if (String(k).slice(0, yest.length + 1) !== yest + "|") continue;
+    const r = rowForStoredOrderKey(k);
+    if (r && !shouldDropMyOrderFlight(r, ts)) return true;
+  }
+  const misc = myOrderMisc.get(yest) || [];
+  return visibleMiscItems(misc, ts).length > 0;
+}
 function dateTabs() {
   const tabs = [];
   const yest = hkYmd(-1), today = hkYmd(0), tomorrow = hkYmd(1);
-  const now = hkNow().getTime();
-  const keepYest = dateIsEnabled(yest) || !!(state.myOrderOn && (
-    [...myOrder].some(k => String(k).startsWith(yest + "|") && !shouldDropMyOrderFlight(rowForStoredOrderKey(k), now))
-    || myOrderMisc.has(yest)
-  ));
-  if (keepYest) tabs.push([yest, dateTabLabel(yest)]);
+  if (yesterdayOrderKeepsChip(hkNow().getTime())) tabs.push([yest, dateTabLabel(yest)]);
   tabs.push([today, dateTabLabel(today)], [tomorrow, dateTabLabel(tomorrow)]);
   return tabs;
 }
 function activeDateTabs() {
   const tabs = dateTabs();
   const tabYmds = tabs.map(t => t[0]);
+  const today = hkYmd(0);
   if (Array.isArray(state.dates)) {
     const kept = state.dates.filter(d => tabYmds.indexOf(d) >= 0);
-    if (kept.length !== state.dates.length) syncDateStateFromDates(kept);
-  } else if (state.date && state.date !== "all" && state.date !== "none" && tabYmds.indexOf(state.date) < 0) {
-    // Stale single date is dropped, not silently reset to today.
-    syncDateStateFromDates([]);
+    if (kept.length !== state.dates.length) {
+      // Dropping a stale yesterday must not leave the board with no day.
+      syncDateStateFromDates(kept.length ? kept : [today]);
+      saveFilters();
+    }
+  } else if (state.date && state.date !== "all" && state.date !== "none" && tabYmds.indexOf(canonicalBoardDate(state.date)) < 0) {
+    syncDateStateFromDates([today]);
+    saveFilters();
   }
   return tabs;
 }
 loadMyOrder();
+activeDateTabs();
 function parseHkiaStatus(s) {
   s = String(s || "").trim();
   if (!s) return { label: "", time: "", ymd: "" };
@@ -6856,11 +6871,25 @@ document.getElementById("done-reg-card").addEventListener("submit", async e => {
   closeModal();
   await submitEscortSend("done", flights);
 });
-function onMaskActivate(e) {
-  if (e && e.target && e.target.id === "modal-mask") closeModal();
+function bindModalMask() {
+  const mask = document.getElementById("modal-mask");
+  if (!mask || mask.dataset.maskBound) return;
+  mask.dataset.maskBound = "1";
+  // Android Chrome delivers the Done button's compatibility click to the mask
+  // that just opened. Close only on a new pointerdown on the mask itself.
+  // pointerup and click stop here and do not dismiss the fill card.
+  const stop = ev => {
+    try { if (ev && ev.stopPropagation) ev.stopPropagation(); } catch (e) {}
+  };
+  mask.addEventListener("pointerdown", ev => {
+    stop(ev);
+    if (!ev || !ev.target || ev.target.id !== "modal-mask") return;
+    closeModal();
+  });
+  mask.addEventListener("pointerup", stop);
+  mask.addEventListener("click", stop);
 }
-document.getElementById("modal-mask").addEventListener("click", onMaskActivate);
-document.getElementById("modal-mask").addEventListener("pointerup", onMaskActivate);
+bindModalMask();
 
 document.getElementById("pw-form").addEventListener("submit", async e => {
   e.preventDefault();

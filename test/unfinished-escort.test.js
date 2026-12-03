@@ -164,7 +164,10 @@ function bootBoard() {
         if (lists.showDep) html += table(lists.depList, "dep");
         return html;
       },
-      bump() { bumpViewData(); }
+      bump() { bumpViewData(); },
+      loadFilters() { loadFilters(); },
+      tabs() { return activeDateTabs().map(t => t.slice()); },
+      canon(d) { return canonicalBoardDate(d); }
     };
   `;
   vm.runInContext(src, sandbox);
@@ -337,6 +340,47 @@ test("a reused flight number does not expire on the previous day's ATA", () => {
     std: "22:40", etd: "22:40", atd: "22:50", status: "At gate"
   });
   assert.equal(api.shouldDrop(late, Date.parse("2026-12-03T00:30:00+08:00")), false);
+});
+
+test("saved 2Dec is dropped on 3 Dec unless a late arrival is still on MyOrder", () => {
+  board.clockMs = Date.parse("2026-12-03T19:28:00+08:00");
+  const saveDates = dates => {
+    board.localStorage.setItem("hkg_fb_filters", JSON.stringify({
+      dates: dates,
+      showArr: true,
+      showDep: true,
+      showPax: true,
+      showCargo: false
+    }));
+    api.loadFilters();
+  };
+  api.applyJobs([]);
+  api.setRows([flight("CX663", { dir: "dep", std: "19:00", etd: "19:00", atd: "", status: "", st: "" })]);
+  api.setOrder(["2026-12-03|D|CX663"]);
+  saveDates(["2026-12-02", "2026-12-03"]);
+  let tabs = api.tabs();
+  const col = (rows, i) => Array.prototype.map.call(rows, t => t[i]).join(",");
+  assert.equal(col(tabs, 0), "2026-12-03,2026-12-04");
+  assert.equal(col(tabs, 1), "3Dec,4Dec");
+  assert.equal([].join.call(api.state.dates, ","), "2026-12-03");
+  assert.equal(api.canon("tomorrow"), "2026-12-03");
+
+  saveDates(["2026-12-02"]);
+  tabs = api.tabs();
+  assert.equal(col(tabs, 0), "2026-12-03,2026-12-04");
+  assert.equal([].join.call(api.state.dates, ","), "2026-12-03");
+
+  const late = flight("CX880", {
+    ymd: "2026-12-02", schedYmd: "2026-12-02", date: "2026-12-02", opYmd: "2026-12-02",
+    dir: "arr", std: "22:40", etd: "22:45", atd: "22:50", status: "At gate", st: "W12"
+  });
+  api.setRows([late]);
+  api.setOrder(["2026-12-02|A|CX880"]);
+  saveDates(["2026-12-02", "2026-12-03"]);
+  tabs = api.tabs();
+  assert.equal(Array.prototype.map.call(tabs, t => t[1]).join(","), "2Dec,3Dec,4Dec");
+  assert.ok(api.state.dates.indexOf("2026-12-02") >= 0);
+  assert.equal(api.shouldDrop(late, board.clockMs), false);
 });
 
 });
