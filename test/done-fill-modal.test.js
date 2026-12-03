@@ -36,10 +36,10 @@ function extractFunction(src, name) {
 const js = inlineScript();
 const css = styleBlock();
 
-test("board rev is identifiable as 143", () => {
-  assert.match(html, /<!-- board-rev 143 -->/);
-  assert.match(html, /const APP_VER = "2026-12-03-board-143"/);
-  assert.match(html, /board-picks\.js\?v=143/);
+test("board rev is identifiable as 144", () => {
+  assert.match(html, /<!-- board-rev 144 -->/);
+  assert.match(html, /const APP_VER = "2026-12-03-board-144"/);
+  assert.match(html, /board-picks\.js\?v=144/);
 });
 
 test("phone keyboard resizes the layout instead of panning a fixed mask", () => {

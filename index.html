@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- board-rev 143 -->
+<!-- board-rev 144 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#386d75">
@@ -82,13 +82,13 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
     width: 100%;
-    overflow: hidden;
-    align-items: stretch;
-  }
-  #row-evkey.evkey-open {
-    position: relative;
-    z-index: 70;
+    /* A clipping row pans iPhone Safari when the native select opens.
+       The OS picker is not inside this box. */
     overflow: visible;
+    align-items: stretch;
+    touch-action: manipulation;
+    -webkit-overflow-scrolling: auto;
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
   }
   #row-evkey .picker {
     position: relative;
@@ -98,7 +98,8 @@
     width: 100%;
     min-width: 0;
     padding: 0;
-    overflow: hidden;
+    overflow: visible;
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
     background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'><path fill='%235c6570' d='M1 1l5 5 5-5'/></svg>");
     background-repeat: no-repeat;
     background-position: right 8px center;
@@ -117,6 +118,7 @@
     text-align: center;
     pointer-events: none;
     white-space: nowrap;
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
   }
   #row-evkey .picker-btn .picker-lab {
     flex: 0 0 auto;
@@ -142,19 +144,33 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    border: 0;
+    background: transparent;
     font-size: 16px;
     cursor: pointer;
     z-index: 1;
+    touch-action: manipulation;
+    /* Default tap colour is a grey disc. On iPhone it sticks when the
+       native picker takes the gesture. rgba(0,0,0,0) is what older iOS honours. */
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
   }
   #row-evkey #btn-confirm,
   #row-evkey .picker,
-  #row-evkey input[type="search"] { min-height: 36px; }
+  #row-evkey input[type="search"] { min-height: 44px; }
   #row-evkey #btn-confirm {
     flex: none;
     width: 100%;
     min-width: 0;
     padding: 6px 4px;
     font-size: 14px;
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
+  }
+  /* filter:brightness on :active sticks on iOS after the touch is lost.
+     A background shift does not leave a layer behind. */
+  #row-evkey #btn-confirm:active,
+  #row-evkey #btn-confirm.is-pressed {
+    filter: none;
+    background: #1b3d44;
   }
   #row-evkey input[type="search"] {
     width: 100%;
@@ -187,6 +203,7 @@
     background: rgba(23, 23, 23, 0.48);
     pointer-events: auto;
     touch-action: none;
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
   }
   .al-picker-mask[hidden], #al-picker-mask[hidden] { display: none; }
   .al-row-btn, #btn-myorder, #btn-ld-loading, #btn-al {
@@ -1041,10 +1058,10 @@
     <div class="table-wrap" id="box-arr"></div>
   </section>
 </main>
-<script src="/board-picks.js?v=143"></script>
+<script src="/board-picks.js?v=144"></script>
 <script>
 const AIRLINES = ["CX","LH","LD","LX","3S","NH","C6","MS","6E","CK","MU"];
-const APP_VER = "2026-12-03-board-143";
+const APP_VER = "2026-12-03-board-144";
 // Created once, before any startup date normalisation. Building a new
 // DateTimeFormat per flight made a cold Done tap spend seconds in Intl and
 // Android Chrome showed 網頁沒有回應.
@@ -2459,6 +2476,10 @@ function bindActivate(el, handler, key) {
     clearPressed();
     if (escortEl) escortDownOn.delete(el);
   });
+  // iOS can drop pointerup when a system picker steals the touch, which
+  // left .is-pressed (and its dim filter) on the control.
+  el.addEventListener("pointerleave", clearPressed);
+  el.addEventListener("blur", clearPressed);
   el.addEventListener("click", run);
 }
 function bindSegActivate(el, handler) {
@@ -2542,7 +2563,10 @@ function isDangerOverlayOpen() {
 function syncDangerOverlayMask() {
   const mask = document.getElementById("al-picker-mask");
   if (!mask) return;
-  const open = isDangerOverlayOpen();
+  // The dim layer is only for the in-page airline list. MyEV/MyKey are
+  // native selects; painting this fixed mask on their pointerdown is what
+  // dimmed the board and left the grey tap disc (board 143 screenshot).
+  const open = isAirlinePickerOpen();
   mask.hidden = !open;
   mask.setAttribute("aria-hidden", open ? "false" : "true");
 }
@@ -2573,10 +2597,12 @@ function setAirlinePickerOpen(open) {
 }
 function setEvKeyPickerOpen(open) {
   const wasOpen = evKeyPickerOpen;
-  evKeyPickerOpen = !!open;
-  const row = document.getElementById("row-evkey");
-  if (row) row.classList.toggle("evkey-open", evKeyPickerOpen);
-  syncDangerOverlayMask();
+  const next = !!open;
+  evKeyPickerOpen = next;
+  // Do not touch the mask or row layout here. Either change on the tap
+  // turn cancels the iOS picker and sticks the highlight. Mark the tap so
+  // a live paint will not scroll the board under the open picker.
+  if (next !== wasOpen) lastTapAt = Date.now();
   syncPickerDangerButtons();
   if (wasOpen && !evKeyPickerOpen) armEscortGuard(ESCORT_GUARD_AFTER_UP_MS);
 }
@@ -6257,13 +6283,27 @@ function evkeyFace(id) {
   const btn = document.getElementById(id + "-btn");
   if (!btn) return;
   const lab = id === "myev" ? "MyEV" : "MyKey";
-  if (!val) {
-    btn.className = "picker-btn is-empty";
-    btn.innerHTML = '<span class="picker-lab">' + lab + "</span>";
-  } else {
-    btn.className = "picker-btn";
-    btn.innerHTML = '<span class="picker-lab">' + lab + '</span><span class="picker-val">' + val + "</span>";
+  let labEl = btn.querySelector(".picker-lab");
+  if (!labEl) {
+    labEl = document.createElement("span");
+    labEl.className = "picker-lab";
+    btn.appendChild(labEl);
   }
+  if (labEl.textContent !== lab) labEl.textContent = lab;
+  // Keep the existing nodes. Replacing innerHTML on the tap that just
+  // closed the native picker orphaned iOS's tap highlight.
+  if (btn.classList) btn.classList.toggle("is-empty", !val);
+  let valEl = btn.querySelector(".picker-val");
+  if (!val) {
+    if (valEl && valEl.remove) valEl.remove();
+    return;
+  }
+  if (!valEl) {
+    valEl = document.createElement("span");
+    valEl.className = "picker-val";
+    btn.appendChild(valEl);
+  }
+  if (valEl.textContent !== val) valEl.textContent = val;
 }
 function fillEvKeyOptions(id, list) {
   const el = document.getElementById(id);
@@ -6349,22 +6389,31 @@ async function confirmEvKey() {
   }
 }
 
+function evKeySelectFocused() {
+  const ae = document.activeElement;
+  return !!(ae && (ae.id === "myev" || ae.id === "mykey"));
+}
 function bindEvKeyPickerGuard(id) {
   const el = document.getElementById(id);
   if (!el || el.dataset.evKeyGuardBound) return;
   el.dataset.evKeyGuardBound = "1";
-  const stop = ev => { try { if (ev && ev.stopPropagation) ev.stopPropagation(); } catch (e) {} };
-  const open = ev => { stop(ev); setEvKeyPickerOpen(true); };
-  const close = ev => { stop(ev); setEvKeyPickerOpen(false); };
+  const open = () => { setEvKeyPickerOpen(true); };
+  const closeIfNone = () => {
+    // iOS blurs the select you left after the next one has already focused.
+    if (evKeySelectFocused()) return;
+    setEvKeyPickerOpen(false);
+  };
   el.addEventListener("pointerdown", open);
   el.addEventListener("focus", open);
-  el.addEventListener("click", stop);
-  el.addEventListener("change", ev => {
-    stop(ev);
+  el.addEventListener("change", () => {
     evkeyReady();
+    const ae = document.activeElement;
+    // This select's picker has closed. If focus already moved to the
+    // other one, leave that lock in place.
+    if (ae && ae !== el && (ae.id === "myev" || ae.id === "mykey")) return;
     setEvKeyPickerOpen(false);
   });
-  el.addEventListener("blur", close);
+  el.addEventListener("blur", closeIfNone);
 }
 fillEvKeyOptions("myev", EVS);
 fillEvKeyOptions("mykey", KEYS);
