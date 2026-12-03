@@ -159,6 +159,95 @@ export function sortFlightsByTime(flights) {
   });
 }
 
+function normJobAction(action, body) {
+  const a = String(action || "").toLowerCase().trim().replace(/-/g, "_").replace(/\s+/g, "_");
+  if (a === "govcc") return "go_vcc";
+  if (a === "nosup") return "no_sup";
+  if (a === "done" || a === "go" || a === "sby" || a === "signed" || a === "no_sup" || a === "go_vcc" || a === "ev_key") return a;
+  const text = String(body || "");
+  if (/No Sup and all correct/i.test(text)) return "no_sup";
+  if (/GO VCC/.test(text)) return "go_vcc";
+  if (/^SBY\s/m.test(text)) return "sby";
+  if (/\sSigned\s*$/m.test(text)) return "signed";
+  if (/\sGO\s*$/m.test(text)) return "go";
+  return "done";
+}
+
+function sameEscortFlight(a, b) {
+  const ka = flightKey(a && a.flight);
+  const kb = flightKey(b && b.flight);
+  if (!ka || ka !== kb) return false;
+  const da = normDir(a && a.dir);
+  const db = normDir(b && b.dir);
+  if (da && db && da !== db) return false;
+  return true;
+}
+
+/**
+ * Latest sent action per flight. A sent SBY/SIGNED/GO/GO VCC with no later
+ * DONE is unfinished. Jobs should be newest-first; timestamps break ties.
+ */
+export function unfinishedFlightsFromJobRows(rows, ymd) {
+  const sorted = (rows || []).slice().sort((a, b) => {
+    const au = String((a && (a.updated_at || a.created_at)) || "");
+    const bu = String((b && (b.updated_at || b.created_at)) || "");
+    if (au !== bu) return au < bu ? 1 : -1;
+    return String((a && a.created_at) || "") < String((b && b.created_at) || "") ? 1 : -1;
+  });
+  const seen = new Set();
+  const out = [];
+  for (const row of sorted) {
+    if (!row || String(row.status || "") !== "sent") continue;
+    const act = normJobAction(row.action, row.body || row.text);
+    if (act === "ev_key") continue;
+    let flights = row.flights;
+    if (typeof flights === "string") {
+      try { flights = JSON.parse(flights || "[]"); } catch { flights = []; }
+    }
+    for (const f of flights || []) {
+      if (!f) continue;
+      const fy = normYmd(f.ymd || f.date);
+      if (ymd && fy !== ymd) continue;
+      const k = flightKey(f.flight);
+      if (!k) continue;
+      const id = (fy || "") + "|" + (normDir(f.dir) || "") + "|" + k;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (act === "done") continue;
+      out.push({ flight: k, dir: normDir(f.dir), ymd: fy || "" });
+    }
+  }
+  return out;
+}
+
+/** Keep omitted flights that still have a sent, not-done escort job. */
+export function retainUnfinishedFlights(prev, incoming, unfinished) {
+  const next = Array.isArray(incoming) ? incoming.slice() : [];
+  const open = unfinished || [];
+  for (const rec of prev || []) {
+    if (!rec || !open.some((f) => sameEscortFlight(f, rec))) continue;
+    if (next.some((f) => sameEscortFlight(f, rec))) continue;
+    next.push(rec);
+  }
+  return next;
+}
+
+async function loadSentEscortJobRows(db, staffId) {
+  if (!db || !staffId) return [];
+  const since = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+  try {
+    const res = await db.prepare(
+      `SELECT action, body, flights, status, created_at, updated_at
+       FROM escort_done_jobs
+       WHERE staff_id = ? AND status = 'sent' AND updated_at >= ?
+       ORDER BY updated_at DESC LIMIT 300`
+    ).bind(staffId, since).all();
+    return (res && res.results) || [];
+  } catch (e) {
+    return [];
+  }
+}
+
 /** Writer merge: keep existing flights and add/overwrite by flight number. */
 export function mergeFlights(existing, incoming) {
   const out = [];
@@ -428,6 +517,12 @@ async function upsertOrder(db, staffId, ymd, { flights, misc, keepInfo, mergeMis
     let incoming = flights;
     if (protectExisting) incoming = resolveSessionFlights(prevFlights, flights);
     else if (mergeWriter) incoming = mergeFlights(prevFlights, flights);
+    else {
+      // UPDATE / replace without merge must not drop a flight that still has
+      // a sent escort job. An explicit drop list, applied below, still removes it.
+      const open = unfinishedFlightsFromJobRows(await loadSentEscortJobRows(db, staffId), ymd);
+      incoming = retainUnfinishedFlights(prevFlights, incoming, open);
+    }
     nextFlights = keepInfo ? keepExistingInfo(prevFlights, incoming) : incoming;
   }
   if (dropFlights && dropFlights.length) {
