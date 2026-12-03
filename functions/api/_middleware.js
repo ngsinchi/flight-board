@@ -9,7 +9,8 @@ export async function onRequest(context) {
     path === "/api/myorder" || path.endsWith("/api/myorder") ||
     path === "/api/done" || path.endsWith("/api/done") ||
     path === "/api/wa-lease" || path.endsWith("/api/wa-lease") ||
-    path === "/api/ld-plan" || path.endsWith("/api/ld-plan")
+    path === "/api/ld-plan" || path.endsWith("/api/ld-plan") ||
+    path === "/api/app-ver" || path.endsWith("/api/app-ver")
   ) {
     return context.next();
   }

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- board-rev 144 -->
+<!-- board-rev 145 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#386d75">
@@ -1058,10 +1058,10 @@
     <div class="table-wrap" id="box-arr"></div>
   </section>
 </main>
-<script src="/board-picks.js?v=144"></script>
+<script src="/board-picks.js?v=145"></script>
 <script>
 const AIRLINES = ["CX","LH","LD","LX","3S","NH","C6","MS","6E","CK","MU"];
-const APP_VER = "2026-12-03-board-144";
+const APP_VER = "2026-12-03-board-145";
 // Created once, before any startup date normalisation. Building a new
 // DateTimeFormat per flight made a cold Done tap spend seconds in Intl and
 // Android Chrome showed 網頁沒有回應.
@@ -1221,6 +1221,8 @@ let myOrderTimes = new Map();
 let myOrderInfo = new Map();
 let myOrderMisc = new Map();
 let myOrderOrderedAt = new Map();
+// Sent escort work that is not Done yet. The row follows this job, not only MyOrder.
+let unfinishedEscort = new Map();
 function orderYmd(date) {
   if (date === "today") return hkYmd(0);
   if (date === "tomorrow") return hkYmd(1);
@@ -1603,6 +1605,7 @@ function hasMyOrderData() {
     myOrder.size,
     myOrderMisc.size,
     doneHidden.size,
+    unfinishedEscort.size,
     (ROWS && ROWS.length) || 0,
     state.myOrderOn ? 1 : 0,
     Math.floor(Date.now() / 15000)
@@ -1718,11 +1721,20 @@ function orderSchedStamp(r, now) {
   }
   return at;
 }
+function actualBeforeSchedule(r, at) {
+  // Daily flight numbers are reused. An ATA whose Hong Kong date is before
+  // this operation's scheduled day is the previous duty, the same rule as
+  // not attaching last night's actual to tonight's flight number.
+  if (!r || !at) return false;
+  const sched = orderSchedYmd(r);
+  return !!(sched && hkYmdAt(at.getTime()) < sched);
+}
 function officialMyOrderActualMs(r, now) {
   // Official ATA/ATD only: HKIA At gate / Dep. Landed is not official arrival actual.
   if (!r || !hasVal(r.atd) || !isActualStatus(r.status)) return null;
   const at = actualStamp(r.atd, r, now);
-  return at ? at.getTime() : null;
+  if (!at || actualBeforeSchedule(r, at)) return null;
+  return at.getTime();
 }
 function orderReceiptIso(r) {
   if (!r) return "";
@@ -1763,6 +1775,8 @@ function isLateEveningArrival(r) {
 }
 function shouldDropMyOrderFlight(r, now) {
   if (!r) return false;
+  // 已交、未 Done 嘅護送跟住工單留低，唔好用 ATA+24 小時拎走。
+  if (hasUnfinishedEscort(r)) return false;
   // 撳 Done 即時拎走。22:00–23:59 入口只可以 Done 拎走，過午夜同冇今日收據都唔好刪。
   // 其他航班：官方 ATA/ATD（At gate / Dep）加 24 小時先拎走。
   // 冇官方實際就只留香港今日同聽日。昨日航班要有今日 WhatsApp 寫入先留。
@@ -1800,6 +1814,7 @@ function rowForStoredOrderKey(k) {
 }
 function clientMayPersistDrop(r, now) {
   if (!r) return false;
+  if (hasUnfinishedEscort(r)) return false;
   if (hiddenByDone(r)) return true;
   if (isLateEveningArrival(r)) return false;
   const officialMs = officialMyOrderActualMs(r, now);
@@ -1888,7 +1903,7 @@ function pruneExpiredMyOrder() {
       changed = true;
     }
   }
-  if (!hasMyOrderData()) setMyOrderView(false);
+  if (!hasMyOrderData() && !hasOpenEscortWork()) setMyOrderView(false);
   if (changed) {
     saveMyOrder();
     schedulePersistPrune([...changedDays], drop);
@@ -1943,7 +1958,7 @@ function removePickKeys(keys) {
     }
     selected.delete(k);
   });
-  if (!hasMyOrderData()) setMyOrderView(false);
+  if (!hasMyOrderData() && !hasOpenEscortWork()) setMyOrderView(false);
   if (!selected.size) state.onlyPicked = false;
 }
 function removeSelectedFlights() {
@@ -2064,11 +2079,93 @@ function actualStamp(timeStr, r, now) {
   }
   return at;
 }
+function unfinishedKey(ymd, dir, flight) {
+  const y = orderYmd(ymd);
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(y || "") ? y : "";
+  const d = normOrderDir(dir);
+  const fl = flightKeyBase(flight) || flightKey(flight);
+  if (!day || !d || !fl) return "";
+  return day + "|" + d + "|" + fl;
+}
+function rowUnfinishedKey(r) {
+  if (!r) return "";
+  return unfinishedKey(orderSchedYmd(r) || dutyYmd(r), r.dir, orderFlightBase(r) || r.flight);
+}
+function hasUnfinishedEscort(r) {
+  const k = rowUnfinishedKey(r);
+  return !!(k && unfinishedEscort.has(k) && !hiddenByDone(r));
+}
+function hasOpenEscortWork() {
+  if (!unfinishedEscort.size) return false;
+  for (const rec of unfinishedEscort.values()) {
+    if (!hiddenByDone({ ymd: rec.ymd, schedYmd: rec.ymd, date: rec.ymd, dir: rec.dir, flight: rec.flight })) return true;
+  }
+  return false;
+}
+function forgetUnfinishedFlights(flights) {
+  (flights || []).forEach(f => {
+    const k = unfinishedKey(f && (f.ymd || f.date || f.schedYmd), f && f.dir, f && f.flight);
+    if (k) unfinishedEscort.delete(k);
+  });
+}
+function jobsNewestFirst(jobs) {
+  return (jobs || []).slice().sort((a, b) => {
+    const au = String((a && (a.updated_at || a.created_at)) || "");
+    const bu = String((b && (b.updated_at || b.created_at)) || "");
+    if (au !== bu) return au < bu ? 1 : -1;
+    const ac = String((a && a.created_at) || "");
+    const bc = String((b && b.created_at) || "");
+    return ac < bc ? 1 : ac > bc ? -1 : 0;
+  });
+}
+function rebuildUnfinishedEscort(jobs) {
+  const next = new Map();
+  const seen = new Set();
+  jobsNewestFirst(jobs).forEach(job => {
+    if (String((job && job.status) || "").toLowerCase() !== "sent") return;
+    const raw = String((job && job.action) || "").toLowerCase();
+    if (raw === "ev_key") return;
+    const act = escortActionOf(job);
+    if (act === "ev_key") return;
+    (job.flights || []).forEach(f => {
+      const k = unfinishedKey(f && (f.ymd || f.date), f && f.dir, f && f.flight);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      if (act === "done") return;
+      const day = k.split("|")[0];
+      next.set(k, {
+        ymd: day,
+        dir: f.dir,
+        flight: flightKeyBase(f.flight) || flightKey(f.flight) || f.flight,
+        stand: f.stand || f.st || "",
+        action: act
+      });
+    });
+  });
+  unfinishedEscort = next;
+  bumpViewData();
+}
+function applyMineEscortJobs(jobs) {
+  const list = jobs || [];
+  applyEscortLocksFromJobs(list);
+  rebuildUnfinishedEscort(list);
+  list.forEach(job => {
+    if (String((job && job.status) || "") !== "sent") return;
+    if (escortActionOf(job) !== "done") return;
+    const flights = (job.flights || []).filter(f => {
+      const k = unfinishedKey(f && (f.ymd || f.date), f && f.dir, f && f.flight);
+      return !k || !unfinishedEscort.has(k);
+    });
+    if (flights.length) rememberDoneFlights(flights);
+  });
+}
 function hiddenByTime(r) {
+  // Unfinished escort stays on the main board past ATA+90 / ATD+60 until Done.
+  if (hasUnfinishedEscort(r)) return false;
   const t = r.atd || (isActualStatus(r.status) ? (r.etd || r.std) : "");
   if (!t) return false;
   const at = actualStamp(t, r);
-  if (!at) return false;
+  if (!at || actualBeforeSchedule(r, at)) return false;
   const now = hkNow();
   const waitMs = r.dir === "arr" ? 90 * 60 * 1000 : 60 * 60 * 1000;
   return now.getTime() - at.getTime() > waitMs;
@@ -2131,7 +2228,7 @@ function removeFlightsFromLocalMyOrder(flights) {
       if (ky === ymd && (kf === fl || kb === fl)) selected.delete(k);
     });
   });
-  if (!hasMyOrderData()) setMyOrderView(false);
+  if (!hasMyOrderData() && !hasOpenEscortWork()) setMyOrderView(false);
   saveMyOrder();
   savePicks();
 }
@@ -2145,6 +2242,7 @@ function ymdsFromFlights(flights) {
   return [...days];
 }
 function rememberDoneFlights(flights) {
+  forgetUnfinishedFlights(flights);
   (flights || []).forEach(f => {
     const k = doneHideKeyFromParts(orderSchedYmd(f) || f.ymd || f.date, f.dir || "dep", orderFlightBase(f) || f.flight);
     if (k) doneHidden.add(k);
@@ -2168,12 +2266,7 @@ async function pullSentDoneHides() {
   try {
     const { res, data } = await authFetch("/api/done?mine=1");
     if (!res.ok || !data || !data.ok) return;
-    applyEscortLocksFromJobs(data.jobs || []);
-    (data.jobs || []).forEach(job => {
-      if (String((job && job.status) || "") !== "sent") return;
-      if (escortActionOf(job) !== "done") return;
-      rememberDoneFlights(job.flights || []);
-    });
+    applyMineEscortJobs(data.jobs || []);
     syncEscortButtons();
   } catch (e) {}
 }
@@ -2243,20 +2336,46 @@ function syntheticMyOrderRows(all) {
   });
   return all ? out : out.filter(e => !myOrderEntryCovered(e, ROWS));
 }
+function syntheticUnfinishedRows() {
+  const out = [];
+  unfinishedEscort.forEach(rec => {
+    if (!rec || hiddenByDone({ ymd: rec.ymd, schedYmd: rec.ymd, date: rec.ymd, dir: rec.dir, flight: rec.flight })) return;
+    if (liveRowForOrder(rec.ymd, rec.dir, rec.flight)) return;
+    const dir = normOrderDir(rec.dir) === "A" ? "arr" : "dep";
+    out.push({
+      ymd: rec.ymd, schedYmd: rec.ymd, date: rec.ymd, opYmd: "",
+      dir: dir, flight: rec.flight, al: airlineOf(rec.flight) || "", t: "J",
+      std: "", etd: "", atd: "", st: rec.stand || "", status: "", src: "Escort"
+    });
+  });
+  return out;
+}
+function myOrderViewActive() {
+  return !!(state.myOrderOn && (hasMyOrderData() || hasOpenEscortWork()));
+}
 function displayRows() {
   const rows = ROWS || [];
-  if (!(state.myOrderOn && hasMyOrderData())) return rows;
-  const extra = syntheticMyOrderRows();
+  const extra = [];
+  const seen = new Set((rows || []).map(rowViewIdent));
+  const add = r => {
+    if (!r) return;
+    const id = rowViewIdent(r);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    extra.push(r);
+  };
+  if (myOrderViewActive()) (syntheticMyOrderRows() || []).forEach(add);
+  (syntheticUnfinishedRows() || []).forEach(add);
   return extra.length ? rows.concat(extra) : rows;
 }
 function visibleMyOrderCount() {
-  const sig = String(myOrder.size) + "|" + String((ROWS && ROWS.length) || 0) + "|" + String(doneHidden.size) + "|" + (state.myOrderOn ? "1" : "0") + "|" + String(viewDataGen);
+  const sig = String(myOrder.size) + "|" + String(unfinishedEscort.size) + "|" + String((ROWS && ROWS.length) || 0) + "|" + String(doneHidden.size) + "|" + (state.myOrderOn ? "1" : "0") + "|" + String(viewDataGen);
   if (visMyOrderCountCache.sig === sig) return visMyOrderCountCache.n;
   const seen = new Set();
   let n = 0;
   const now = hkNow().getTime();
   for (const r of displayRows()) {
-    if (!myOrderHas(r) || hiddenByDone(r) || shouldDropMyOrderFlight(r, now)) continue;
+    if ((!myOrderHas(r) && !hasUnfinishedEscort(r)) || hiddenByDone(r) || shouldDropMyOrderFlight(r, now)) continue;
     const k = myOrderKey(r) || rowKey(r);
     if (!k || seen.has(k)) continue;
     seen.add(k);
@@ -2317,11 +2436,15 @@ function isLdDepToday(r) {
   return al === "LD";
 }
 function isLdLoadingView() {
-  return !!(state.ldLoading && !(state.myOrderOn && hasMyOrderData()));
+  return !!(state.ldLoading && !myOrderViewActive());
 }
 function pass(r) {
-  if (state.myOrderOn && hasMyOrderData()) {
-    if (hiddenByDone(r) || shouldDropMyOrderFlight(r, hkNow().getTime())) return false;
+  if (myOrderViewActive()) {
+    if (hiddenByDone(r)) return false;
+    if (hasUnfinishedEscort(r)) {
+      return passViewFilters(r, { ignoreDate: true, ignoreDir: true, ignoreKind: true, ignoreAirline: true });
+    }
+    if (shouldDropMyOrderFlight(r, hkNow().getTime())) return false;
     if (!myOrderHas(r)) return false;
     // Own orders (WA or self-added) stay listed in MyOrder even when the
     // date / dir / kind / airline chips would hide them on the main board.
@@ -2708,7 +2831,7 @@ function myOrderFlightLabel(r) {
   return raw;
 }
 function flightCellText(r) {
-  if (state.myOrderOn && hasMyOrderData()) return myOrderFlightLabel(r);
+  if (myOrderViewActive()) return myOrderFlightLabel(r);
   return (r && r.flight) || "";
 }
 function cell(v) { return v ? esc(v) : "—"; }
@@ -3040,13 +3163,24 @@ function boardViewListsSig() {
     enabledDates().join(","), state.showArr ? "1" : "0", state.showDep ? "1" : "0",
     state.showPax ? "1" : "0", state.showCargo ? "1" : "0",
     JSON.stringify(state.al), state.ldLoading ? "1" : "0",
-    state.myOrderOn ? "1" : "0", myOrder.size, doneHidden.size
+    state.myOrderOn ? "1" : "0", myOrder.size, unfinishedEscort.size, doneHidden.size
   ].join("|");
+}
+function shownMyOrderDirections(myView, showArr, showDep, arrList, depList) {
+  // MyOrder with flights in only one direction must not paint the other
+  // direction's 「呢個篩選暫時無航班。」 card.
+  let arr = !!showArr;
+  let dep = !!showDep;
+  const nArr = (arrList && arrList.length) || 0;
+  const nDep = (depList && depList.length) || 0;
+  if (myView && nArr && !nDep) dep = false;
+  if (myView && nDep && !nArr) arr = false;
+  return { showArr: arr, showDep: dep };
 }
 function boardViewLists() {
   const sig = boardViewListsSig();
   if (listsCache && listsCacheSig === sig) return listsCache;
-  const myView = !!(state.myOrderOn && hasMyOrderData());
+  const myView = myOrderViewActive();
   const showArr = !!state.showArr;
   const showDep = !!state.showDep;
   // MyOrder already-on-the-list flights must appear in both lists even if
@@ -3065,10 +3199,11 @@ function boardViewLists() {
     depList = [];
   }
   const filled = completeViewLists(arrList, depList, listArr, listDep, viewRows, myView);
+  const shown = shownMyOrderDirections(myView, listArr, listDep, filled.arrList, filled.depList);
   listsCache = {
     myView: myView,
-    showArr: listArr,
-    showDep: listDep,
+    showArr: shown.showArr,
+    showDep: shown.showDep,
     viewRows: viewRows,
     arrList: filled.arrList,
     depList: filled.depList
@@ -3808,31 +3943,46 @@ function dateTabLabel(df) {
   const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
   return String(+m[2]) + months[+m[1] - 1];
 }
+function yesterdayOrderKeepsChip(now) {
+  // Yesterday stays only while MyOrder or misc still has something that has
+  // not expired, including a 22:00–23:59 arrival waiting for Done.
+  // A date left enabled in saved filters is not a reason to keep the chip.
+  const yest = hkYmd(-1);
+  const ts = asHkTime(now);
+  for (const k of myOrder) {
+    if (String(k).slice(0, yest.length + 1) !== yest + "|") continue;
+    const r = rowForStoredOrderKey(k);
+    if (r && !shouldDropMyOrderFlight(r, ts)) return true;
+  }
+  const misc = myOrderMisc.get(yest) || [];
+  return visibleMiscItems(misc, ts).length > 0;
+}
 function dateTabs() {
   const tabs = [];
   const yest = hkYmd(-1), today = hkYmd(0), tomorrow = hkYmd(1);
-  const now = hkNow().getTime();
-  const keepYest = dateIsEnabled(yest) || !!(state.myOrderOn && (
-    [...myOrder].some(k => String(k).startsWith(yest + "|") && !shouldDropMyOrderFlight(rowForStoredOrderKey(k), now))
-    || myOrderMisc.has(yest)
-  ));
-  if (keepYest) tabs.push([yest, dateTabLabel(yest)]);
+  if (yesterdayOrderKeepsChip(hkNow().getTime())) tabs.push([yest, dateTabLabel(yest)]);
   tabs.push([today, dateTabLabel(today)], [tomorrow, dateTabLabel(tomorrow)]);
   return tabs;
 }
 function activeDateTabs() {
   const tabs = dateTabs();
   const tabYmds = tabs.map(t => t[0]);
+  const today = hkYmd(0);
   if (Array.isArray(state.dates)) {
     const kept = state.dates.filter(d => tabYmds.indexOf(d) >= 0);
-    if (kept.length !== state.dates.length) syncDateStateFromDates(kept);
-  } else if (state.date && state.date !== "all" && state.date !== "none" && tabYmds.indexOf(state.date) < 0) {
-    // Stale single date is dropped, not silently reset to today.
-    syncDateStateFromDates([]);
+    if (kept.length !== state.dates.length) {
+      // Dropping a stale yesterday must not leave the board with no day.
+      syncDateStateFromDates(kept.length ? kept : [today]);
+      saveFilters();
+    }
+  } else if (state.date && state.date !== "all" && state.date !== "none" && tabYmds.indexOf(canonicalBoardDate(state.date)) < 0) {
+    syncDateStateFromDates([today]);
+    saveFilters();
   }
   return tabs;
 }
 loadMyOrder();
+activeDateTabs();
 function parseHkiaStatus(s) {
   s = String(s || "").trim();
   if (!s) return { label: "", time: "", ymd: "" };
@@ -6721,11 +6871,25 @@ document.getElementById("done-reg-card").addEventListener("submit", async e => {
   closeModal();
   await submitEscortSend("done", flights);
 });
-function onMaskActivate(e) {
-  if (e && e.target && e.target.id === "modal-mask") closeModal();
+function bindModalMask() {
+  const mask = document.getElementById("modal-mask");
+  if (!mask || mask.dataset.maskBound) return;
+  mask.dataset.maskBound = "1";
+  // Android Chrome delivers the Done button's compatibility click to the mask
+  // that just opened. Close only on a new pointerdown on the mask itself.
+  // pointerup and click stop here and do not dismiss the fill card.
+  const stop = ev => {
+    try { if (ev && ev.stopPropagation) ev.stopPropagation(); } catch (e) {}
+  };
+  mask.addEventListener("pointerdown", ev => {
+    stop(ev);
+    if (!ev || !ev.target || ev.target.id !== "modal-mask") return;
+    closeModal();
+  });
+  mask.addEventListener("pointerup", stop);
+  mask.addEventListener("click", stop);
 }
-document.getElementById("modal-mask").addEventListener("click", onMaskActivate);
-document.getElementById("modal-mask").addEventListener("pointerup", onMaskActivate);
+bindModalMask();
 
 document.getElementById("pw-form").addEventListener("submit", async e => {
   e.preventDefault();
