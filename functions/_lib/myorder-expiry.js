@@ -1,12 +1,17 @@
 /**
  * MyOrder flight auto-expiry.
  * Done still removes immediately (handled elsewhere).
- * Also expire 24 hours after official ATA/ATD (HKIA At gate / Dep).
+ * Arrivals whose STA (`time`) or same-day official ATA is 22:00–23:59 HKT
+ * stay until Done, including after Hong Kong midnight and after ATA+24h.
+ * That is the board rule: those arrivals are removed only by Done.
+ * Other flights expire 24 hours after official ATA/ATD (HKIA At gate / Dep).
  * With no official actual, keep Hong Kong today and tomorrow.
  * A writer order received today for yesterday's flight (delayed arrival) stays.
- * A yesterday order with no receipt today is stale and drops.
+ * A yesterday order outside that late-arrival window, with no receipt today, drops.
+ * An early-morning clock such as 00:13 is outside the window.
  * Dates after tomorrow still wait until HK today >= scheduled ymd+2.
- * Never treat MyOrder `time` as ATA/ATD.
+ * Never treat MyOrder `time` as ATA/ATD for the 24h clock. `time` is the
+ * STA/STD the board already uses for the 22:00–23:59 arrival exemption.
  */
 
 const EXPIRE_AFTER_MS = 24 * 60 * 60 * 1000;
@@ -168,12 +173,38 @@ export function orderedAtIsHkDay(orderedAt, todayYmd) {
   return hkYmdAt(t) === todayYmd;
 }
 
+/** 22:00–23:59 inclusive. 21:59 and 00:00 are outside the board's late window. */
+export function isLateEveningClock(timeStr) {
+  const tm = normTime(timeStr);
+  if (!tm) return false;
+  const h = Number(tm.slice(0, 2));
+  const m = Number(tm.slice(3, 5));
+  const mins = h * 60 + m;
+  return mins >= 22 * 60 && mins <= 23 * 60 + 59;
+}
+
+/**
+ * Board rule: an arrival stays until Done when its STA, or its own day's
+ * official ATA, is 22:00–23:59 HKT. `time` is that STA. A next-day ATA on
+ * the same flight number is a different occurrence and does not qualify.
+ */
+export function isLateEveningArrival(flightRec, official) {
+  if (normDir(flightRec && flightRec.dir) !== "A") return false;
+  if (isLateEveningClock(flightRec && flightRec.time)) return true;
+  if (!official || !official.ata) return false;
+  const ymd = String((flightRec && (flightRec.ymd || flightRec.date)) || "");
+  if (ymd && official.feedYmd && official.feedYmd !== ymd) return false;
+  return isLateEveningClock(official.ata);
+}
+
 /**
  * official: { ata, feedYmd } | null
  * todayYmd: Hong Kong calendar date at nowMs
  * flightRec.ordered_at: writer receipt ISO, when a WhatsApp order included this flight today
+ * flightRec.time: STA/STD. Used only for the 22:00–23:59 arrival exemption, not as ATA.
  */
 export function shouldExpireMyOrderFlight(flightRec, official, nowMs, todayYmd) {
+  if (isLateEveningArrival(flightRec, official)) return false;
   const ymd = String((flightRec && (flightRec.ymd || flightRec.date)) || "");
   if (official && official.ata && official.feedYmd) {
     const at = officialActualMs(official.feedYmd, official.ata);

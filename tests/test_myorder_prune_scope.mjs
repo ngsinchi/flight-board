@@ -11,6 +11,7 @@ import {
   onRequestPost,
   onRequestPut,
   pruneStoredOrders,
+  removeFlightsFromStaff,
 } from "../functions/api/myorder.js";
 import { runAllStaffSweep } from "../myorder-sweep-worker/worker.js";
 import { feedYmd } from "../functions/_lib/flight-times.js";
@@ -109,7 +110,8 @@ const yesterday = shiftYmd(today, -1);
 const older = shiftYmd(today, -2);
 const expired = [{ flight: "CX100", dir: "A", time: "08:00" }];
 const keepToday = [{ flight: "CX200", dir: "A", time: "10:00" }];
-const keepYday = [{ flight: "CX300", dir: "A", time: "22:00" }];
+// Outside 22:00–23:59, so a yesterday row with no receipt today still drops.
+const keepYday = [{ flight: "CX300", dir: "A", time: "10:30" }];
 
 {
   const db = freshDb();
@@ -225,6 +227,51 @@ const keepYday = [{ flight: "CX300", dir: "A", time: "22:00" }];
   const stamped = carryOrderedAt(prev, [{ flight: "CX702", dir: "A", ordered_at: "2026-11-29T05:00:00.000Z" }]);
   assert.equal(stamped[0].ordered_at, "2026-11-29T05:00:00.000Z", "a new writer receipt replaces the old one");
   console.log("ok - carryOrderedAt keeps the stored receipt");
+}
+
+{
+  const db = freshDb();
+  const writtenLastNight = "2020-01-01T00:00:00.000Z";
+  seedOrder(db, STAFF_A, yesterday, [
+    { flight: "CX2048", dir: "A", time: "23:37", ordered_at: writtenLastNight },
+    { flight: "CX419", dir: "A", time: "22:00", ordered_at: writtenLastNight },
+    { flight: "CX100", dir: "A", time: "18:20", ordered_at: writtenLastNight },
+    { flight: "CX507", dir: "A", time: "00:13", ordered_at: writtenLastNight },
+  ]);
+  seedOrder(db, STAFF_B, yesterday, [
+    { flight: "CX880", dir: "A", time: "23:59", ordered_at: writtenLastNight },
+  ]);
+
+  const { status, data } = await readJson(await onRequestGet({
+    request: req("GET", `https://example.test/api/myorder?staff_id=${STAFF_A}&ymd=${yesterday}`),
+    env: envWith(db),
+  }));
+  assert.equal(status, 200);
+  assert.equal(data.ok, true);
+  assert.equal((data.orders || []).length, 1);
+  assert.equal(data.orders[0].ymd, yesterday);
+  const keptNos = (list) => flightNos(list).slice().sort();
+  assert.deepEqual(keptNos(data.orders[0].flights), ["CX2048", "CX419"]);
+  assert.deepEqual(keptNos(flightsOf(db, STAFF_A, yesterday)), ["CX2048", "CX419"]);
+  assert.deepEqual(flightNos(flightsOf(db, STAFF_B, yesterday)), ["CX880"], "GET A must not prune B's late arrival");
+
+  await runAllStaffSweep(d1FromSqlite(db));
+  assert.deepEqual(keptNos(flightsOf(db, STAFF_A, yesterday)), ["CX2048", "CX419"], "sweep keeps the late window");
+  assert.deepEqual(flightNos(flightsOf(db, STAFF_B, yesterday)), ["CX880"]);
+
+  await removeFlightsFromStaff(d1FromSqlite(db), STAFF_A, [
+    { flight: "CX2048", dir: "arr", ymd: yesterday },
+    { flight: "CX419", dir: "A", ymd: yesterday },
+  ]);
+  const afterDone = await readJson(await onRequestGet({
+    request: req("GET", `https://example.test/api/myorder?staff_id=${STAFF_A}&ymd=${yesterday}`),
+    env: envWith(db),
+  }));
+  assert.equal(afterDone.status, 200);
+  assert.deepEqual(afterDone.data.orders || [], [], "Done removes the late arrivals and GET does not restore them");
+  assert.equal(flightsOf(db, STAFF_A, yesterday), null);
+  assert.deepEqual(flightNos(flightsOf(db, STAFF_B, yesterday)), ["CX880"], "Done for A leaves B's late arrival");
+  console.log("ok - late-evening arrivals survive midnight until Done; earlier and 00:13 flights expire");
 }
 
 console.log("test_myorder_prune_scope ok");

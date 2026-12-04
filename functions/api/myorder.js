@@ -498,9 +498,10 @@ async function loadOfficialActualIndex(db, extraYmds) {
 
 /**
  * Persist auto-expiry on the server: drop flights 24h after official ATA/ATD
- * (excel_feed ata is already At gate / Dep only). With no official actual, keep
- * today and tomorrow, and a yesterday flight whose writer receipt is today.
- * Delete empty leftover rows for ymd < today.
+ * (excel_feed ata is already At gate / Dep only). A 22:00–23:59 arrival stays
+ * until Done, same as the board, including after midnight and after ATA+24h.
+ * With no official actual, keep today and tomorrow, and a yesterday flight
+ * whose writer receipt is today. Delete empty leftover rows for ymd < today.
  * When staffId is omitted, prune every staff so all devices see the same result.
  */
 async function pruneStoredOrders(db, { staffId = null, ymd = null, nowMs = Date.now(), todayYmd = feedYmd(0) } = {}) {
