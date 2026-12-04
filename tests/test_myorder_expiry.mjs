@@ -68,6 +68,56 @@ function idx(rowsByYmd) {
   assert.equal(shouldExpireMyOrderFlight(olderFresh, null, noon29, "2026-11-29"), true, "receipt today does not keep a flight older than yesterday");
 }
 
+// 22:00–23:59 arrivals written yesterday stay after midnight until Done.
+// Done itself deletes the flight (see prune-scope); expiry must not drop them.
+{
+  const justAfter = justAfterMidnight;
+  const daysLater = Date.parse("2026-12-05T08:00:00+08:00");
+  const writtenLastNight = "2026-11-27T15:03:11.000Z"; // 23:03 HKT
+  for (const time of ["22:00", "23:37", "23:59", "2337"]) {
+    const rec = { ymd: yday, flight: "CX2048", dir: "A", time, ordered_at: writtenLastNight };
+    assert.equal(shouldExpireMyOrderFlight(rec, null, justAfter, today), false, time + " stays just after midnight");
+    assert.equal(shouldExpireMyOrderFlight(rec, null, morning, today), false, time + " stays in the morning");
+    assert.equal(shouldExpireMyOrderFlight(rec, null, daysLater, "2026-12-05"), false, time + " stays until Done");
+  }
+  const arrDir = { ymd: yday, flight: "CX2048", dir: "arr", time: "23:37", ordered_at: writtenLastNight };
+  assert.equal(shouldExpireMyOrderFlight(arrDir, null, morning, today), false, "dir arr is an arrival");
+  const edgeBefore = { ymd: yday, flight: "CX100", dir: "A", time: "21:59", ordered_at: writtenLastNight };
+  assert.equal(shouldExpireMyOrderFlight(edgeBefore, null, morning, today), true, "21:59 is outside the window");
+  const depLate = { ymd: yday, flight: "CX251", dir: "D", time: "23:37", ordered_at: writtenLastNight };
+  assert.equal(shouldExpireMyOrderFlight(depLate, null, morning, today), true, "a late departure is not the arrival window");
+}
+
+// Same-day official ATA in 22:00–23:59 keeps an earlier STA past ATA+24h.
+// A next-day ATA on the same flight number does not.
+{
+  const staEarly = { ymd: yday, flight: "CX419", dir: "A", time: "21:10" };
+  const sameDay = { ata: "22:05", feedYmd: yday };
+  const after24h = officialActualMs(yday, "22:05") + EXPIRE_AFTER_MS;
+  assert.equal(shouldExpireMyOrderFlight(staEarly, sameDay, morning, today), false);
+  assert.equal(shouldExpireMyOrderFlight(staEarly, sameDay, after24h, "2026-11-29"), false, "late ATA stays until Done");
+  const ataOnly = { ymd: yday, flight: "CX419", dir: "A", time: "" };
+  assert.equal(shouldExpireMyOrderFlight(ataOnly, sameDay, after24h, "2026-11-29"), false);
+  const otherOccurrence = { ata: "23:10", feedYmd: today };
+  const daytime = { ymd: yday, flight: "CX100", dir: "A", time: "18:00" };
+  const afterOther = officialActualMs(today, "23:10") + EXPIRE_AFTER_MS;
+  assert.equal(
+    shouldExpireMyOrderFlight(daytime, otherOccurrence, afterOther, "2026-11-30"),
+    true,
+    "tomorrow's late ATA is a different flight"
+  );
+}
+
+// 00:13 is outside the board window, including when the order ymd was remapped onto yesterday.
+{
+  const cx507 = {
+    ymd: yday, flight: "CX507", dir: "A", time: "00:13",
+    ordered_at: "2026-11-27T15:07:31.000Z",
+  };
+  assert.equal(shouldExpireMyOrderFlight(cx507, null, justAfterMidnight, today), true);
+  assert.equal(shouldExpireMyOrderFlight(cx507, null, morning, today), true);
+}
+
 // Do not guess from MyOrder `time` (often STA/STD). Official ATA/ATD+24h still wins over a fresh receipt.
 {
   const rec = { ymd: yday, flight: "CX251", dir: "D", time: "23:00" };
@@ -93,7 +143,8 @@ function idx(rowsByYmd) {
   assert.equal(hit.ata, "00:24");
   assert.equal(hit.feedYmd, today);
   const expireAt = officialActualMs(today, "00:24") + EXPIRE_AFTER_MS;
-  const flights = [{ flight: "CX702", dir: "A", time: "23:00" }];
+  // STA outside 22:00–23:59, so official ATA+24h still expires this delay.
+  const flights = [{ flight: "CX702", dir: "A", time: "21:30" }];
   assert.deepEqual(pruneExpiredFlights(flights, yday, officialIndex, expireAt - 1, today), flights);
   assert.deepEqual(pruneExpiredFlights(flights, yday, officialIndex, expireAt, "2026-11-29"), []);
 }
