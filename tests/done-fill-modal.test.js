@@ -37,8 +37,8 @@ const js = inlineScript();
 const css = styleBlock();
 
 test("board rev is identifiable as 150", () => {
-  assert.match(html, /<!-- board-rev 155 -->/);
-  assert.match(html, /const APP_VER = "2026-12-05-board-155"/);
+  assert.match(html, /<!-- board-rev 156 -->/);
+  assert.match(html, /const APP_VER = "2026-12-05-board-156"/);
   assert.match(html, /board-picks\.js\?v=154/);
 });
 

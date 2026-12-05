@@ -13,9 +13,9 @@ const appVerApi = fs.readFileSync(path.join(root, "functions/api/app-ver.js"), "
 const rev = html.match(/<!-- board-rev (\d+) -->/);
 const ver = html.match(/const APP_VER = "([^"]+)";/);
 assert.ok(rev && ver, "board-rev / APP_VER missing");
-assert.equal(rev[1], "155");
-assert.equal(ver[1], "2026-12-05-board-155");
-assert.match(appVer, /export const APP_VER = "2026-12-05-board-155"/);
+assert.equal(rev[1], "156");
+assert.equal(ver[1], "2026-12-05-board-156");
+assert.match(appVer, /export const APP_VER = "2026-12-05-board-156"/);
 assert.match(html, /board-picks\.js\?v=154/);
 
 assert.match(maint, /export const MAINTENANCE_MODE = false/);

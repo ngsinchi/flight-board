@@ -42,11 +42,130 @@ async function loadLdPlanStands(db, dates) {
   return out;
 }
 
-async function withActionTimes(csv, db, dates) {
+const overlayMem = new Map();
+const OVERLAY_CAP = 4;
+const overlaySchemaReady = new WeakSet();
+let lastSnapshotKick = 0;
+
+export function resetExcelOverlayCache() {
+  overlayMem.clear();
+  lastSnapshotKick = 0;
+}
+
+function fnv1a(text) {
+  let h = 2166136261;
+  const s = String(text || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function rememberOverlay(key, csv) {
+  if (overlayMem.has(key)) overlayMem.delete(key);
+  overlayMem.set(key, csv);
+  while (overlayMem.size > OVERLAY_CAP) {
+    overlayMem.delete(overlayMem.keys().next().value);
+  }
+}
+
+async function ensureOverlaySchema(db) {
+  if (!db || overlaySchemaReady.has(db)) return;
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS excel_overlay_cache (
+      cache_key TEXT PRIMARY KEY,
+      csv TEXT NOT NULL,
+      stored_at INTEGER NOT NULL
+    )`
+  ).run();
+  overlaySchemaReady.add(db);
+}
+
+async function overlayStamp(db, dates) {
+  if (!db) return null;
+  const since = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+  let jobN = 0;
+  let jobMx = "";
+  try {
+    const row = await db.prepare(
+      `SELECT COUNT(*) AS n, IFNULL(MAX(updated_at), '') AS mx
+       FROM escort_done_jobs
+       WHERE status IN ('sent', 'error') AND (created_at >= ? OR updated_at >= ?)`
+    ).bind(since, since).first();
+    jobN = Number(row && row.n || 0);
+    jobMx = String(row && row.mx || "");
+  } catch {
+    return null;
+  }
+  let planKey = "";
+  try {
+    const plans = await loadLdPlanStands(db, dates);
+    planKey = plans.map((p) => [p.ymd || "", p.flight || "", p.dir || "", p.st || ""].join("|")).sort().join("\n");
+  } catch {
+    planKey = "";
+  }
+  return jobN + "|" + jobMx + "|" + fnv1a(planKey);
+}
+
+async function readOverlay(db, key) {
+  try {
+    const row = await db.prepare(
+      "SELECT csv FROM excel_overlay_cache WHERE cache_key = ?"
+    ).bind(key).first();
+    return row && typeof row.csv === "string" ? row.csv : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeOverlay(db, key, csv) {
+  try {
+    await ensureOverlaySchema(db);
+    await db.prepare(
+      `INSERT INTO excel_overlay_cache (cache_key, csv, stored_at) VALUES (?, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET csv = excluded.csv, stored_at = excluded.stored_at`
+    ).bind(key, csv, Date.now()).run();
+  } catch {
+    // The response is already computed. A later request will rebuild it.
+  }
+}
+
+async function computeActionTimes(csv, db, dates) {
   const jobs = await loadActionJobs(db);
   const plans = await loadLdPlanStands(db, dates);
   const todayYmd = (dates && dates[0]) || "";
   return attachActionTimes(csv || "", jobs, todayYmd, plans, dates);
+}
+
+async function withActionTimes(csv, db, dates, builtAt) {
+  const stamp = await overlayStamp(db, dates);
+  const key = stamp == null
+    ? ""
+    : [builtAt || 0, String(csv || "").length, (dates || []).join(","), stamp].join("|");
+  if (key) {
+    const mem = overlayMem.get(key);
+    if (mem != null) return mem;
+    const stored = await readOverlay(db, key);
+    if (stored != null) {
+      rememberOverlay(key, stored);
+      return stored;
+    }
+  }
+  const out = await computeActionTimes(csv, db, dates);
+  if (key) {
+    rememberOverlay(key, out);
+    await writeOverlay(db, key, out);
+  }
+  return out;
+}
+
+function kickSnapshot(db, waitUntil) {
+  if (!db || typeof waitUntil !== "function") return;
+  const now = Date.now();
+  if (now - lastSnapshotKick < 60_000) return;
+  lastSnapshotKick = now;
+  waitUntil(buildBoardSnapshot(db).catch(() => {}));
 }
 
 function unauthorized() {
@@ -106,15 +225,17 @@ async function loadFeed(db, ymd) {
 
 async function saveFeed(db, ymd, csv) {
   await ensureSchema(db);
+  const builtAt = Date.now();
   await db.prepare(
     "INSERT INTO excel_feed (ymd, csv, built_at) VALUES (?, ?, ?) ON CONFLICT(ymd) DO UPDATE SET csv = excluded.csv, built_at = excluded.built_at"
-  ).bind(ymd, csv, Date.now()).run();
+  ).bind(ymd, csv, builtAt).run();
+  return builtAt;
 }
 
 async function refresh(db, cacheKey, prevCsv, opts) {
   const csv = await buildTimesCsv(prevCsv || "", opts);
-  await saveFeed(db, cacheKey, csv);
-  return csv;
+  const builtAt = await saveFeed(db, cacheKey, csv);
+  return { csv, builtAt };
 }
 
 export async function onRequest(context) {
@@ -140,25 +261,27 @@ export async function onRequest(context) {
 
   if (usable && !force) {
     if (stale && context.waitUntil && db) {
+      const snap = Date.now() - lastSnapshotKick >= 60_000;
+      if (snap) lastSnapshotKick = Date.now();
       context.waitUntil(
         refresh(db, plan.cacheKey, existing.csv, buildOpts)
-          .then(() => buildBoardSnapshot(db))
+          .then(() => (snap ? buildBoardSnapshot(db) : null))
           .catch(() => {})
       );
-    } else if (db && context.waitUntil) {
-      context.waitUntil(buildBoardSnapshot(db).catch(() => {}));
+    } else {
+      kickSnapshot(db, context.waitUntil && ((p) => context.waitUntil(p)));
     }
-    const csv = await withActionTimes(existing.csv, db, plan.dates);
+    const csv = await withActionTimes(existing.csv, db, plan.dates, Number(existing.built_at || 0));
     return csvResponse(csv, { "X-Excel-Cache": stale ? "stale" : "fresh", ...extra });
   }
 
   if (!db) {
-    const csv = await withActionTimes(await buildTimesCsv("", buildOpts), db, plan.dates);
+    const csv = await withActionTimes(await buildTimesCsv("", buildOpts), db, plan.dates, 0);
     return csvResponse(csv, { "X-Excel-Cache": "miss", ...extra });
   }
 
   const built = await refresh(db, plan.cacheKey, (existing && existing.csv) || "", buildOpts);
-  const csv = await withActionTimes(built, db, plan.dates);
-  if (context.waitUntil) context.waitUntil(buildBoardSnapshot(db).catch(() => {}));
+  const csv = await withActionTimes(built.csv, db, plan.dates, built.builtAt);
+  kickSnapshot(db, context.waitUntil && ((p) => context.waitUntil(p)));
   return csvResponse(csv, { "X-Excel-Cache": "built", ...extra });
 }

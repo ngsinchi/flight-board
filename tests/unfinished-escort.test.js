@@ -701,7 +701,7 @@ test("writer replace drops a flight once Done is the latest job, and an explicit
 
 test("app version is board 153", async () => {
   const { APP_VER } = await import("../functions/_lib/app-ver.js");
-  assert.equal(APP_VER, "2026-12-05-board-155");
-  assert.match(html, /<!-- board-rev 155 -->/);
+  assert.equal(APP_VER, "2026-12-05-board-156");
+  assert.match(html, /<!-- board-rev 156 -->/);
   assert.match(html, /\/board-picks\.js\?v=154/);
 });

@@ -242,7 +242,19 @@ function buildText(flights, name, action, nowMs = Date.now()) {
 
 export { nameHeader, buildText, inferAction, clickTimeHkt, flightIsLockedByJobs, jobLockActive, staleLockJobsToSupersede, ESCORT_LOCK_STALE_MS };
 
+const doneSchemaReady = new WeakSet();
+const donePruneAt = new WeakMap();
+const DONE_PRUNE_EVERY_MS = 10 * 60 * 1000;
+
 export async function ensureSchema(db) {
+  if (!db) return;
+  if (doneSchemaReady.has(db)) {
+    const last = donePruneAt.get(db) || 0;
+    if (Date.now() - last < DONE_PRUNE_EVERY_MS) return;
+    donePruneAt.set(db, Date.now());
+    await pruneOldEscortJobs(db);
+    return;
+  }
   await db.prepare(
     `CREATE TABLE IF NOT EXISTS escort_done_jobs (
       id TEXT PRIMARY KEY,
@@ -267,6 +279,8 @@ export async function ensureSchema(db) {
   await db.prepare(
     "CREATE INDEX IF NOT EXISTS idx_escort_done_jobs_created ON escort_done_jobs (created_at)"
   ).run();
+  doneSchemaReady.add(db);
+  donePruneAt.set(db, Date.now());
   await pruneOldEscortJobs(db);
 }
 
@@ -359,13 +373,17 @@ export async function onRequestGet(context) {
   const request = context.request;
   const env = context.env;
   const asWriter = writeKeyOk(request, env);
-  const sess = await getSession(env, request);
-  if (!sess && !asWriter) return json({ error: "未授權" }, 401);
-
-  await ensureSchema(env.DB);
   const url = new URL(request.url);
   const id = String(url.searchParams.get("id") || "").trim();
   const status = String(url.searchParams.get("status") || "").trim();
+  const writerQueue = asWriter && !id && (status === "pending" || status === "sending");
+  const cookie = request.headers.get("Cookie") || "";
+  const sess = (!writerQueue || cookie.includes("hkg_fb_session"))
+    ? await getSession(env, request)
+    : null;
+  if (!sess && !asWriter) return json({ error: "未授權" }, 401);
+
+  await ensureSchema(env.DB);
 
   if (asWriter && !id && (status === "pending" || status === "sending")) {
     const rows = (await env.DB.prepare(

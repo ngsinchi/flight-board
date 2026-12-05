@@ -614,17 +614,48 @@ const FV_MAX_PAGES = 20;
 const FV_PROBE_WINDOW = 6;
 const FV_SLOW_PAGE_MS = 26000;
 const FV_REFRESH_LOCK_MS = 45 * 1000;
+const FV_PAGE_LOCK_MS = 20 * 1000;
+const fvSchemaReady = new WeakSet();
+const parsedFvRows = new Map();
+const PARSED_FV_CAP = 180;
 
 function parseCachedRows(rec) {
+  const raw = String((rec && rec.rows_json) || "");
+  if (!raw || raw === "[]") return [];
+  const key = [
+    rec.page || "",
+    rec.fetched_at || "",
+    raw.length,
+    raw.slice(0, 48),
+    raw.slice(-24),
+  ].join("|");
+  const hit = parsedFvRows.get(key);
+  if (hit) return hit;
+  let part = [];
   try {
-    const part = JSON.parse((rec && rec.rows_json) || "[]");
-    return Array.isArray(part) ? part : [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) part = parsed;
   } catch {
-    return [];
+    part = [];
   }
+  parsedFvRows.set(key, part);
+  if (parsedFvRows.size > PARSED_FV_CAP) {
+    parsedFvRows.delete(parsedFvRows.keys().next().value);
+  }
+  return part;
+}
+
+function pageHasRows(rec) {
+  if (!rec) return false;
+  if (rec.has_rows != null && rec.rows_json == null) return Number(rec.has_rows) > 0;
+  const raw = rec.rows_json;
+  if (typeof raw !== "string") return parseCachedRows(rec).length > 0;
+  const s = raw.trim();
+  return s.length > 2 && s !== "[]" && s !== "null";
 }
 
 async function ensureFvCacheSchema(db) {
+  if (!db || fvSchemaReady.has(db)) return;
   await db.prepare(
     `CREATE TABLE IF NOT EXISTS fv_page_cache (
       ymd TEXT NOT NULL,
@@ -650,6 +681,17 @@ async function ensureFvCacheSchema(db) {
       PRIMARY KEY (ymd, airline, arr_dep)
     )`
   ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS fv_page_lock (
+      ymd TEXT NOT NULL,
+      airline TEXT NOT NULL,
+      arr_dep TEXT NOT NULL,
+      page INTEGER NOT NULL,
+      started_at INTEGER NOT NULL,
+      PRIMARY KEY (ymd, airline, arr_dep, page)
+    )`
+  ).run();
+  fvSchemaReady.add(db);
 }
 
 function fvCacheYmd(dateFilter) {
@@ -697,6 +739,41 @@ async function writeFvPage(db, ymd, airline, arrDep, page, totalPages, rows, las
 // The logged-in board reads this cache through /api/fv. Origin total_pages is not
 // trusted: empty tail pages (a stale "13" with data only through page 8) are a
 // boundary, not more flights. A slow origin must not erase a stand already stored.
+function fvPageShape(cached, now) {
+  now = now || Date.now();
+  const byPage = new Map();
+  for (const rec of cached || []) {
+    const page = Number(rec && rec.page);
+    if (page >= 1) byPage.set(page, rec);
+  }
+  const filled = [];
+  for (const [page, rec] of byPage) {
+    if (!pageHasRows(rec)) continue;
+    filled.push({
+      page,
+      fetchedAt: Number(rec.fetched_at || 0),
+      lastUpdate: rec.last_update_time || "",
+    });
+  }
+  filled.sort((a, b) => a.page - b.page);
+  const lastFilled = filled.length ? filled[filled.length - 1].page : 0;
+  const boundary = byPage.get(lastFilled + 1);
+  const endConfirmed = !!(lastFilled >= 1 && boundary && !pageHasRows(boundary));
+  let stale = false;
+  let lastUpdate = "";
+  for (const page of filled) {
+    if (now - page.fetchedAt > FV_CACHE_TTL_MS) stale = true;
+    if (page.lastUpdate) lastUpdate = page.lastUpdate;
+  }
+  if (boundary && now - Number(boundary.fetched_at || 0) > FV_CACHE_TTL_MS) stale = true;
+  const have = new Set(filled.map((p) => p.page));
+  const gaps = [];
+  for (let p = 1; p <= lastFilled; p++) {
+    if (!have.has(p)) gaps.push(p);
+  }
+  return { lastFilled, endConfirmed, stale, gaps, lastUpdate, pageCount: filled.length };
+}
+
 export function fvPagesFromCache(cached, now) {
   now = now || Date.now();
   const byPage = new Map();
@@ -745,7 +822,7 @@ export function publishedFvTotal(view) {
 
 export function fvRefreshPlan(cached, now) {
   now = now || Date.now();
-  const view = fvPagesFromCache(cached, now);
+  const view = fvPageShape(cached, now);
   const byPage = new Map();
   for (const rec of cached || []) byPage.set(Number(rec.page), rec);
   const need = [];
@@ -768,6 +845,46 @@ export function fvRefreshPlan(cached, now) {
   // Later pages first so afternoon stands are refreshed before the time budget ends.
   need.sort((a, b) => b - a);
   return { need, view };
+}
+
+async function readFvMeta(db, ymd, airline, arrDep) {
+  if (!db) return [];
+  try {
+    const res = await db.prepare(
+      `SELECT page, fetched_at, last_update_time,
+              CASE WHEN IFNULL(rows_json, '') IN ('', '[]') THEN 0 ELSE 1 END AS has_rows
+       FROM fv_page_cache WHERE ymd = ? AND airline = ? AND arr_dep = ?`
+    ).bind(ymd, airline, arrDep).all();
+    return res.results || [];
+  } catch {
+    return readFvPages(db, ymd, airline, arrDep);
+  }
+}
+
+async function readFvOne(db, ymd, airline, arrDep, page) {
+  if (!db) return null;
+  try {
+    return await db.prepare(
+      `SELECT page, rows_json, fetched_at, last_update_time
+       FROM fv_page_cache WHERE ymd = ? AND airline = ? AND arr_dep = ? AND page = ?`
+    ).bind(ymd, airline, arrDep, page).first();
+  } catch {
+    return null;
+  }
+}
+
+async function takeFvPageLock(db, ymd, airline, arrDep, page, now) {
+  try {
+    const info = await db.prepare(
+      `INSERT INTO fv_page_lock (ymd, airline, arr_dep, page, started_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(ymd, airline, arr_dep, page) DO UPDATE SET started_at = excluded.started_at
+       WHERE fv_page_lock.started_at <= excluded.started_at - ?`
+    ).bind(ymd, airline, arrDep, page, now, FV_PAGE_LOCK_MS).run();
+    const changes = info && info.meta ? Number(info.meta.changes || 0) : 0;
+    return changes > 0;
+  } catch {
+    return true;
+  }
 }
 
 async function takeFvLock(db, ymd, airline, arrDep, now) {
@@ -796,14 +913,22 @@ export async function refreshFvCache(db, job, opts = {}) {
   await ensureFvCacheSchema(db);
   const ymd = fvCacheYmd(job.dateFilter);
   const now = opts.now || Date.now();
+  const lockPage = Number(opts.lockPage || 0);
   if (opts.respectLock !== false) {
-    const got = await takeFvLock(db, ymd, job.al, job.arrDep, now);
+    const got = lockPage
+      ? await takeFvPageLock(db, ymd, job.al, job.arrDep, lockPage, now)
+      : await takeFvLock(db, ymd, job.al, job.arrDep, now);
     if (!got) return { refreshed: [], locked: true };
   }
-  const cached = await readFvPages(db, ymd, job.al, job.arrDep);
-  const plan = fvRefreshPlan(cached, now);
-  let pages = Array.isArray(opts.pages) ? opts.pages.slice() : plan.need.slice();
-  if (plan.view.endConfirmed) pages = pages.filter(p => p <= plan.view.lastFilled + 1);
+  let pages = Array.isArray(opts.pages) ? opts.pages.slice() : null;
+  let lastFilled = 1;
+  if (!pages) {
+    const cached = await readFvPages(db, ymd, job.al, job.arrDep);
+    const plan = fvRefreshPlan(cached, now);
+    pages = plan.need.slice();
+    if (plan.view.endConfirmed) pages = pages.filter(p => p <= plan.view.lastFilled + 1);
+    lastFilled = plan.view.lastFilled || 1;
+  }
   pages = [...new Set(pages.filter(p => p >= 1 && p <= FV_MAX_PAGES))];
   pages.sort((a, b) => b - a);
   const limit = opts.maxPages || pages.length;
@@ -811,14 +936,14 @@ export async function refreshFvCache(db, job, opts = {}) {
   const timeout = opts.pageTimeoutMs || FV_SLOW_PAGE_MS;
   const fetcher = opts.fetchPage || (page => defaultFetchFvPage(job, page, timeout));
   const refreshed = [];
-  await poolMap(pages, opts.concurrency || FV_PAGE_CONCURRENCY, async (page) => {
+  await poolMap(pages, opts.concurrency || (pages.length > 1 ? FV_PAGE_CONCURRENCY : 1), async (page) => {
     let data;
     try { data = await fetcher(page); }
     catch { return; }
     if (!data || !Array.isArray(data.rows)) return;
     await writeFvPage(
       db, ymd, job.al, job.arrDep, page,
-      Number(data.total_pages) || plan.view.lastFilled || 1,
+      Number(data.total_pages) || lastFilled || 1,
       data.rows,
       data.last_update_time || ""
     );
@@ -844,12 +969,13 @@ export async function serveFvPage(db, query, opts = {}) {
   await ensureFvCacheSchema(db);
   const ymd = fvCacheYmd(query.dateFilter);
   const now = opts.now || Date.now();
-  let cached = await readFvPages(db, ymd, query.airline, query.arrDep);
-  let plan = fvRefreshPlan(cached, now);
+  const requested = Number(query.page || 1);
+  let meta = await readFvMeta(db, ymd, query.airline, query.arrDep);
+  let plan = fvRefreshPlan(meta, now);
   // Page 1 is fast. A cold cache can wait for it so the first paint is not blank.
   // Later pages stay on the background refresh: they are already in D1 when warm,
   // and a 20s+ origin must not hold this response.
-  if (!plan.view.rows.length && Number(query.page || 1) === 1) {
+  if (!plan.view.pageCount && requested === 1) {
     try {
       await refreshFvCache(db, { al: query.airline, arrDep: query.arrDep, dateFilter: query.dateFilter }, {
         pages: [1],
@@ -860,20 +986,34 @@ export async function serveFvPage(db, query, opts = {}) {
         respectLock: false,
       });
     } catch {}
-    cached = await readFvPages(db, ymd, query.airline, query.arrDep);
-    plan = fvRefreshPlan(cached, now);
+    meta = await readFvMeta(db, ymd, query.airline, query.arrDep);
+    plan = fvRefreshPlan(meta, now);
   }
-  if (plan.need.length && typeof opts.waitUntil === "function") {
-    opts.waitUntil(refreshFvCache(db, { al: query.airline, arrDep: query.arrDep, dateFilter: query.dateFilter }, {
-      pageTimeoutMs: opts.pageTimeoutMs || FV_SLOW_PAGE_MS,
-      maxPages: opts.maxPages || 8,
-      fetchPage: opts.fetchPage,
-      now,
-      concurrency: opts.concurrency || 8
-    }).catch(() => {}));
+  // Refresh this page only. A warm slice already has the other pages in D1,
+  // and the board asks for each one itself. While the tail is still open,
+  // also fetch one boundary page so a cold day keeps discovering stands
+  // without an 8-wide origin fan-out on this request.
+  const refreshPages = [];
+  if (plan.need.includes(requested)) refreshPages.push(requested);
+  if (!plan.view.endConfirmed) {
+    const probe = plan.need.find((p) => !refreshPages.includes(p));
+    if (probe) refreshPages.push(probe);
+  }
+  if (refreshPages.length && typeof opts.waitUntil === "function") {
+    for (const page of refreshPages) {
+      opts.waitUntil(refreshFvCache(db, { al: query.airline, arrDep: query.arrDep, dateFilter: query.dateFilter }, {
+        pages: [page],
+        maxPages: 1,
+        concurrency: 1,
+        lockPage: page,
+        pageTimeoutMs: opts.pageTimeoutMs || FV_SLOW_PAGE_MS,
+        fetchPage: opts.fetchPage,
+        now,
+      }).catch(() => {}));
+    }
   }
   const view = plan.view;
-  const rec = (cached || []).find(r => Number(r.page) === Number(query.page || 1));
+  const rec = await readFvOne(db, ymd, query.airline, query.arrDep, requested);
   const rows = rec ? parseCachedRows(rec) : [];
   return {
     status: 200,

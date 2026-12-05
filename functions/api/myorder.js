@@ -572,7 +572,21 @@ async function upsertOrder(db, staffId, ymd, { flights, misc, keepInfo, mergeMis
 }
 
 
-async function loadOfficialActualIndex(db, extraYmds) {
+const officialFragments = new Map();
+let officialCombined = { key: "", index: null };
+let officialFeedParses = 0;
+
+export function resetOfficialFeedCache() {
+  officialFragments.clear();
+  officialCombined = { key: "", index: null };
+  officialFeedParses = 0;
+}
+
+export function officialFeedParseCount() {
+  return officialFeedParses;
+}
+
+function officialYmds(extraYmds) {
   const today = feedYmd(0);
   const ymds = new Set([today, shiftYmd(today, -1), shiftYmd(today, 1)]);
   for (const y of extraYmds || []) {
@@ -582,14 +596,113 @@ async function loadOfficialActualIndex(db, extraYmds) {
       ymds.add(shiftYmd(y, 1));
     }
   }
-  const feeds = [];
-  for (const ymd of ymds) {
-    try {
-      const row = await db.prepare("SELECT csv FROM excel_feed WHERE ymd = ?").bind(ymd).first();
-      if (row && row.csv) feeds.push({ ymd, rows: parseCsv(row.csv) });
-    } catch {}
+  return [...ymds].sort();
+}
+
+async function readFeedMeta(db, ymd) {
+  try {
+    const row = await db.prepare(
+      "SELECT built_at, length(csv) AS csv_len FROM excel_feed WHERE ymd = ?"
+    ).bind(ymd).first();
+    if (!row) return null;
+    const csvLen = Number(row.csv_len || 0);
+    if (!csvLen) return null;
+    return { ymd, builtAt: Number(row.built_at || 0), csvLen };
+  } catch {
+    return { ymd, legacy: true };
   }
-  return buildOfficialActualIndex(feeds);
+}
+
+async function ensureOfficialCache(db) {
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS official_actual_cache (
+      ymd TEXT PRIMARY KEY,
+      built_at INTEGER NOT NULL,
+      csv_len INTEGER NOT NULL,
+      entries_json TEXT NOT NULL
+    )`
+  ).run();
+}
+
+async function readStoredFragment(db, meta) {
+  try {
+    const row = await db.prepare(
+      "SELECT entries_json FROM official_actual_cache WHERE ymd = ? AND built_at = ? AND csv_len = ?"
+    ).bind(meta.ymd, meta.builtAt, meta.csvLen).first();
+    if (!row || !row.entries_json) return null;
+    const entries = JSON.parse(row.entries_json);
+    return Array.isArray(entries) ? entries : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeStoredFragment(db, meta, entries) {
+  try {
+    await ensureOfficialCache(db);
+    await db.prepare(
+      `INSERT INTO official_actual_cache (ymd, built_at, csv_len, entries_json)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(ymd) DO UPDATE SET
+         built_at = excluded.built_at,
+         csv_len = excluded.csv_len,
+         entries_json = excluded.entries_json`
+    ).bind(meta.ymd, meta.builtAt, meta.csvLen, JSON.stringify(entries)).run();
+  } catch {
+    // The in-isolate fragment still answers the next prune.
+  }
+}
+
+async function fragmentEntries(db, meta) {
+  if (!meta || meta.legacy) {
+    try {
+      const row = await db.prepare("SELECT csv FROM excel_feed WHERE ymd = ?").bind(meta.ymd).first();
+      if (!row || !row.csv) return [];
+      officialFeedParses += 1;
+      return [...buildOfficialActualIndex([{ ymd: meta.ymd, rows: parseCsv(row.csv) }]).entries()];
+    } catch {
+      return [];
+    }
+  }
+  const hit = officialFragments.get(meta.ymd);
+  if (hit && hit.builtAt === meta.builtAt && hit.csvLen === meta.csvLen) return hit.entries;
+  const stored = await readStoredFragment(db, meta);
+  if (stored) {
+    officialFragments.set(meta.ymd, { builtAt: meta.builtAt, csvLen: meta.csvLen, entries: stored });
+    return stored;
+  }
+  try {
+    const row = await db.prepare("SELECT csv FROM excel_feed WHERE ymd = ?").bind(meta.ymd).first();
+    if (!row || !row.csv) return [];
+    officialFeedParses += 1;
+    const entries = [...buildOfficialActualIndex([{ ymd: meta.ymd, rows: parseCsv(row.csv) }]).entries()];
+    officialFragments.set(meta.ymd, { builtAt: meta.builtAt, csvLen: meta.csvLen, entries });
+    await writeStoredFragment(db, meta, entries);
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+async function loadOfficialActualIndex(db, extraYmds) {
+  const ymds = officialYmds(extraYmds);
+  const metas = [];
+  for (const ymd of ymds) {
+    const meta = await readFeedMeta(db, ymd);
+    if (meta) metas.push(meta);
+  }
+  const legacy = metas.some((m) => m.legacy);
+  const key = metas.map((m) => (m.legacy ? m.ymd + ":legacy" : `${m.ymd}:${m.builtAt}:${m.csvLen}`)).join("|");
+  if (!legacy && officialCombined.key === key && officialCombined.index) return officialCombined.index;
+  const index = new Map();
+  for (const meta of metas) {
+    for (const pair of await fragmentEntries(db, meta)) {
+      if (!pair || pair.length < 2) continue;
+      index.set(pair[0], pair[1]);
+    }
+  }
+  if (!legacy) officialCombined = { key, index };
+  return index;
 }
 
 /**

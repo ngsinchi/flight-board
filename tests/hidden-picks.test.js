@@ -4532,7 +4532,7 @@ test("board 149 LD LOADING ↔ MyOrder does not paint the date-chip board, and i
   assert.match(htmlSrc, /hasMyOrderData\(\) \|\| hasOpenEscortWork\(\) \|\| holdEmptyMyOrder/);
   assert.match(htmlSrc, /if \(myView && !arrList\.length && !depList\.length\)/, "empty-list fallback must stay MyOrder-only");
   assert.match(htmlSrc, /function resetBoardViewSizeProbe\(/);
-  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-155"/);
+  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-156"/);
 
   const clock = { now: new Date("2026-12-03T21:22:46+08:00") };
   const probe = await bootBoard(null, clock);
@@ -4669,7 +4669,7 @@ test("board 151 virtualizes large lists, keeps MyOrder ↔ LD LOADING cheap, and
   assert.match(wrapCss, /overflow-x:\s*auto/);
   assert.match(wrapCss, /overflow-y:\s*hidden/);
   assert.doesNotMatch(wrapCss, /overflow-y:\s*auto/);
-  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-155"/);
+  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-156"/);
   assert.match(htmlSrc, /function virtualWindow\(/);
   assert.match(htmlSrc, /function shouldVirtualize\(/);
   assert.match(htmlSrc, /function syncVirtualTables\(/);
@@ -4776,7 +4776,7 @@ test("board 151 virtualizes large lists, keeps MyOrder ↔ LD LOADING cheap, and
 
 test("board 152 LD LOADING → empty MyOrder does not scan the date-chip board", async () => {
   const htmlSrc = fs.readFileSync(path.join(root, "index.html"), "utf8");
-  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-155"/);
+  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-156"/);
   assert.match(htmlSrc, /let boardScanProbe = /);
   assert.match(htmlSrc, /function noteBoardScan\(/);
   assert.match(htmlSrc, /if \(myView && !hasMyOrderData\(\) && !hasOpenEscortWork\(\)\)/);
@@ -4887,7 +4887,7 @@ test("board 153 first login and startBoard do not paint a 4Dec+5Dec list; iPhone
   const startSrc = htmlSrc.slice(htmlSrc.indexOf("function openBoardOnMyOrder()"), htmlSrc.indexOf("bindActivate(document.getElementById(\"maint-staff-login\")"));
   const css = htmlSrc.slice(htmlSrc.indexOf("<style>"), htmlSrc.indexOf("</style>"));
 
-  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-155"/);
+  assert.match(htmlSrc, /const APP_VER = "2026-12-05-board-156"/);
   assert.match(htmlSrc, /id="login-pw"[^>]*enterkeyhint="go"/, "iPhone Safari Go and Android Chrome enter must submit the form");
   assert.match(htmlSrc, /id="login-pw"[^>]*autocapitalize="off"/);
   assert.match(htmlSrc, /id="login-id"[^>]*enterkeyhint="next"/);
