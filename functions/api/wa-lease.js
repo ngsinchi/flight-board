@@ -35,7 +35,35 @@ export function leaseIsExpired(row, now) {
   return Number(row.expires_at || 0) <= now;
 }
 
+let cursorSanitizeCount = 0;
+const cursorMemo = { raw: undefined, value: null };
+const leaseReady = new WeakSet();
+
+export function resetCursorMemo() {
+  cursorSanitizeCount = 0;
+  cursorMemo.raw = undefined;
+  cursorMemo.value = null;
+}
+
+export function getCursorSanitizeCount() {
+  return cursorSanitizeCount;
+}
+
+function rememberCursor(raw, value) {
+  cursorMemo.raw = raw;
+  cursorMemo.value = value;
+}
+
+function cursorFromStored(raw) {
+  if (typeof raw !== "string") return sanitizeCursor(raw);
+  if (cursorMemo.raw === raw) return cursorMemo.value;
+  const value = sanitizeCursor(raw);
+  rememberCursor(raw, value);
+  return value;
+}
+
 export function sanitizeCursor(raw) {
+  cursorSanitizeCount += 1;
   if (!raw) return null;
   let src = raw;
   if (typeof raw === "string") {
@@ -81,7 +109,7 @@ export function canAcquire(row, { requester, token, now } = {}) {
 }
 
 export function formatStatus(row, now) {
-  const cursor = row && row.last_cursor ? sanitizeCursor(row.last_cursor) : null;
+  const cursor = row && row.last_cursor ? cursorFromStored(row.last_cursor) : null;
   const holder = row && row.holder ? String(row.holder) : "";
   const expiresAt = row ? Number(row.expires_at || 0) : 0;
   const status = row && row.status ? String(row.status) : "";
@@ -135,7 +163,17 @@ async function readRow(db) {
 
 function parseCursorBind(cursor) {
   const clean = sanitizeCursor(cursor);
-  return clean ? JSON.stringify(clean) : null;
+  if (!clean) return null;
+  const json = JSON.stringify(clean);
+  rememberCursor(json, clean);
+  return json;
+}
+
+async function ensureLease(db) {
+  if (!db || leaseReady.has(db)) return;
+  await ensureSchema(db);
+  await seedRow(db);
+  leaseReady.add(db);
 }
 
 function unauthorized() {
@@ -171,8 +209,7 @@ export async function onRequestPost(context) {
     return json({ error: "動作不正確" }, 400);
   }
 
-  await ensureSchema(env.DB);
-  await seedRow(env.DB);
+  await ensureLease(env.DB);
 
   if (action === "acquire") {
     const newToken = await randomToken();

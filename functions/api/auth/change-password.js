@@ -37,7 +37,7 @@ export async function onRequestPost(context) {
     "UPDATE users SET password_hash = ?, must_change = 0, updated_at = ? WHERE staff_id = ?"
   ).bind(hash, now, user.staff_id).run();
   await context.env.DB.prepare("DELETE FROM sessions WHERE staff_id = ?").bind(user.staff_id).run();
-  const next = await createSession(context.env, user.staff_id, true);
+  const next = await createSession(context.env, user.staff_id);
   return json({ ok: true }, 200, { "Set-Cookie": next.cookie });
 }
 

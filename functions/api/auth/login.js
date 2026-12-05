@@ -5,6 +5,11 @@ import {
   publicUser,
   verifyPassword,
 } from "../../_lib/auth.js";
+import {
+  MAINTENANCE_MODE,
+  isMaintenanceBypass,
+  maintenanceBody,
+} from "../../_lib/maintenance.js";
 
 export async function onRequestPost(context) {
   let body;
@@ -18,14 +23,16 @@ export async function onRequestPost(context) {
   if (!staffId || !password) {
     return json({ error: "請輸入職員編號同密碼" }, 400);
   }
-  const persist = body.stay !== false && body.persist !== false;
+  if (MAINTENANCE_MODE && !isMaintenanceBypass(staffId)) {
+    return json(maintenanceBody(), 403);
+  }
   const user = await context.env.DB.prepare(
     "SELECT staff_id, password_hash, is_admin FROM users WHERE staff_id = ?"
   ).bind(staffId).first();
   if (!user || !(await verifyPassword(password, user.password_hash))) {
     return json({ error: "職員編號或密碼不正確" }, 401);
   }
-  const sess = await createSession(context.env, user.staff_id, persist);
+  const sess = await createSession(context.env, user.staff_id);
   return json({ ok: true, user: publicUser(user) }, 200, { "Set-Cookie": sess.cookie });
 }
 

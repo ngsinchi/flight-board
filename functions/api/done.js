@@ -117,9 +117,35 @@ function latestLockJob(rows, rec, action) {
   return latest;
 }
 
-function flightIsLockedByJobs(rows, rec, action) {
+const ESCORT_LOCK_STALE_MS = 3 * 60 * 1000;
+
+function jobLockActive(row, nowMs = Date.now()) {
+  const status = String((row && row.status) || "").toLowerCase();
+  if (status === "sent") return true;
+  if (status !== "pending" && status !== "sending") return false;
+  const ts = Date.parse((row && (row.updated_at || row.created_at)) || "") || 0;
+  if (!ts) return false;
+  return (nowMs - ts) < ESCORT_LOCK_STALE_MS;
+}
+
+function flightIsLockedByJobs(rows, rec, action, nowMs = Date.now()) {
   const latest = latestLockJob(rows, rec, action);
-  return !!(latest && isActiveLockStatus(latest.status));
+  return !!(latest && jobLockActive(latest, nowMs));
+}
+
+function staleLockJobsToSupersede(rows, flights, action, nowMs = Date.now()) {
+  const ids = [];
+  const seen = new Set();
+  for (const f of flights || []) {
+    const latest = latestLockJob(rows, f, action);
+    if (!latest || !latest.id || seen.has(latest.id)) continue;
+    const status = String(latest.status || "").toLowerCase();
+    if (status !== "pending" && status !== "sending") continue;
+    if (jobLockActive(latest, nowMs)) continue;
+    seen.add(latest.id);
+    ids.push(latest.id);
+  }
+  return ids;
 }
 
 function lastTwoLetters(raw) {
@@ -214,9 +240,21 @@ function buildText(flights, name, action, nowMs = Date.now()) {
   return lines.join("\n");
 }
 
-export { nameHeader, buildText, inferAction, clickTimeHkt };
+export { nameHeader, buildText, inferAction, clickTimeHkt, flightIsLockedByJobs, jobLockActive, staleLockJobsToSupersede, ESCORT_LOCK_STALE_MS };
+
+const doneSchemaReady = new WeakSet();
+const donePruneAt = new WeakMap();
+const DONE_PRUNE_EVERY_MS = 10 * 60 * 1000;
 
 export async function ensureSchema(db) {
+  if (!db) return;
+  if (doneSchemaReady.has(db)) {
+    const last = donePruneAt.get(db) || 0;
+    if (Date.now() - last < DONE_PRUNE_EVERY_MS) return;
+    donePruneAt.set(db, Date.now());
+    await pruneOldEscortJobs(db);
+    return;
+  }
   await db.prepare(
     `CREATE TABLE IF NOT EXISTS escort_done_jobs (
       id TEXT PRIMARY KEY,
@@ -241,6 +279,8 @@ export async function ensureSchema(db) {
   await db.prepare(
     "CREATE INDEX IF NOT EXISTS idx_escort_done_jobs_created ON escort_done_jobs (created_at)"
   ).run();
+  doneSchemaReady.add(db);
+  donePruneAt.set(db, Date.now());
   await pruneOldEscortJobs(db);
 }
 
@@ -303,9 +343,19 @@ export async function onRequestPost(context) {
        WHERE staff_id = ? AND (created_at >= ? OR updated_at >= ?)
        ORDER BY updated_at DESC LIMIT 300`
     ).bind(sess.staff_id, since, since).all()).results || [];
-    accepted = flights.filter((f) => !flightIsLockedByJobs(prior, f, action));
+    const nowMs = Date.now();
+    accepted = flights.filter((f) => !flightIsLockedByJobs(prior, f, action, nowMs));
     if (!accepted.length) {
       return json({ error: "所選航班已經交過呢個動作" }, 409);
+    }
+    const staleIds = staleLockJobsToSupersede(prior, accepted, action, nowMs);
+    if (staleIds.length) {
+      const nowIso = new Date(nowMs).toISOString();
+      for (const sid of staleIds) {
+        await context.env.DB.prepare(
+          "UPDATE escort_done_jobs SET status = 'error', error = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'sending')"
+        ).bind("已被重新發出", nowIso, sid).run();
+      }
     }
   }
 
@@ -323,13 +373,17 @@ export async function onRequestGet(context) {
   const request = context.request;
   const env = context.env;
   const asWriter = writeKeyOk(request, env);
-  const sess = await getSession(env, request);
-  if (!sess && !asWriter) return json({ error: "未授權" }, 401);
-
-  await ensureSchema(env.DB);
   const url = new URL(request.url);
   const id = String(url.searchParams.get("id") || "").trim();
   const status = String(url.searchParams.get("status") || "").trim();
+  const writerQueue = asWriter && !id && (status === "pending" || status === "sending");
+  const cookie = request.headers.get("Cookie") || "";
+  const sess = (!writerQueue || cookie.includes("hkg_fb_session"))
+    ? await getSession(env, request)
+    : null;
+  if (!sess && !asWriter) return json({ error: "未授權" }, 401);
+
+  await ensureSchema(env.DB);
 
   if (asWriter && !id && (status === "pending" || status === "sending")) {
     const rows = (await env.DB.prepare(
