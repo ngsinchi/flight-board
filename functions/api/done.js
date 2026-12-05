@@ -117,9 +117,35 @@ function latestLockJob(rows, rec, action) {
   return latest;
 }
 
-function flightIsLockedByJobs(rows, rec, action) {
+const ESCORT_LOCK_STALE_MS = 3 * 60 * 1000;
+
+function jobLockActive(row, nowMs = Date.now()) {
+  const status = String((row && row.status) || "").toLowerCase();
+  if (status === "sent") return true;
+  if (status !== "pending" && status !== "sending") return false;
+  const ts = Date.parse((row && (row.updated_at || row.created_at)) || "") || 0;
+  if (!ts) return false;
+  return (nowMs - ts) < ESCORT_LOCK_STALE_MS;
+}
+
+function flightIsLockedByJobs(rows, rec, action, nowMs = Date.now()) {
   const latest = latestLockJob(rows, rec, action);
-  return !!(latest && isActiveLockStatus(latest.status));
+  return !!(latest && jobLockActive(latest, nowMs));
+}
+
+function staleLockJobsToSupersede(rows, flights, action, nowMs = Date.now()) {
+  const ids = [];
+  const seen = new Set();
+  for (const f of flights || []) {
+    const latest = latestLockJob(rows, f, action);
+    if (!latest || !latest.id || seen.has(latest.id)) continue;
+    const status = String(latest.status || "").toLowerCase();
+    if (status !== "pending" && status !== "sending") continue;
+    if (jobLockActive(latest, nowMs)) continue;
+    seen.add(latest.id);
+    ids.push(latest.id);
+  }
+  return ids;
 }
 
 function lastTwoLetters(raw) {
@@ -214,7 +240,7 @@ function buildText(flights, name, action, nowMs = Date.now()) {
   return lines.join("\n");
 }
 
-export { nameHeader, buildText, inferAction, clickTimeHkt };
+export { nameHeader, buildText, inferAction, clickTimeHkt, flightIsLockedByJobs, jobLockActive, staleLockJobsToSupersede, ESCORT_LOCK_STALE_MS };
 
 export async function ensureSchema(db) {
   await db.prepare(
@@ -303,9 +329,19 @@ export async function onRequestPost(context) {
        WHERE staff_id = ? AND (created_at >= ? OR updated_at >= ?)
        ORDER BY updated_at DESC LIMIT 300`
     ).bind(sess.staff_id, since, since).all()).results || [];
-    accepted = flights.filter((f) => !flightIsLockedByJobs(prior, f, action));
+    const nowMs = Date.now();
+    accepted = flights.filter((f) => !flightIsLockedByJobs(prior, f, action, nowMs));
     if (!accepted.length) {
       return json({ error: "所選航班已經交過呢個動作" }, 409);
+    }
+    const staleIds = staleLockJobsToSupersede(prior, accepted, action, nowMs);
+    if (staleIds.length) {
+      const nowIso = new Date(nowMs).toISOString();
+      for (const sid of staleIds) {
+        await context.env.DB.prepare(
+          "UPDATE escort_done_jobs SET status = 'error', error = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'sending')"
+        ).bind("已被重新發出", nowIso, sid).run();
+      }
     }
   }
 

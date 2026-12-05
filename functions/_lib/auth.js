@@ -1,5 +1,6 @@
 export const COOKIE = "hkg_fb_session";
-export const MAX_AGE = 7 * 24 * 60 * 60;
+export const MAX_AGE = 7 * 24 * 60 * 60; // getSession expiry cap only; cookies are never this long
+export const COOKIE_MAX_AGE = 12 * 60 * 60;
 export const IDLE_AGE = 120 * 60;
 const PBKDF2_ITERS = 100000;
 let sessionSchemaReady = false;
@@ -57,9 +58,14 @@ export function parseCookies(request) {
 }
 
 export function sessionCookie(token, maxAge) {
-  let c = `${COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/`;
-  if (typeof maxAge === "number") c += `; Max-Age=${maxAge}`;
-  return c;
+  // iPhone Safari often drops a fetch Set-Cookie that has no Max-Age/Expires,
+  // which made 117 logins bounce straight back to the gate. Use a 12h cookie
+  // (not 7 days) so Safari will store it; clearing site data still logs out.
+  // Close-browser logout is enforced by the JS UI session marker, not by
+  // omitting Max-Age.
+  const age = typeof maxAge === "number" && maxAge > 0 ? maxAge : COOKIE_MAX_AGE;
+  const expires = new Date(Date.now() + age * 1000).toUTCString();
+  return `${COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${age}; Expires=${expires}`;
 }
 
 export function clearCookie() {
@@ -170,17 +176,18 @@ export async function touchSession(env, token) {
   ).bind(now, token, now).run();
 }
 
-export async function createSession(env, staffId, persist) {
+export async function createSession(env, staffId, _persist) {
   await ensureSessionSchema(env);
   const token = await randomToken();
-  const maxAge = persist ? MAX_AGE : 12 * 60 * 60;
+  // Server-side cap only. The browser cookie is always a session cookie.
+  const maxAge = 12 * 60 * 60;
   const nowIso = new Date().toISOString();
   const expires = new Date(Date.now() + maxAge * 1000).toISOString();
   await env.DB.prepare("DELETE FROM sessions WHERE staff_id = ?").bind(staffId).run();
   await env.DB.prepare(
     "INSERT INTO sessions (token, staff_id, expires_at, last_active_at) VALUES (?, ?, ?, ?)"
   ).bind(token, staffId, expires, nowIso).run();
-  return { token, cookie: sessionCookie(token, persist ? MAX_AGE : undefined) };
+  return { token, cookie: sessionCookie(token) };
 }
 
 export function publicUser(row) {
