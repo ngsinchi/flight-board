@@ -347,9 +347,20 @@
   th.pick::before, td.pick::before {
     content: "";
     position: absolute;
-    top: -6px; bottom: -6px; left: 0; right: 0;
+    /* Stay inside this cell. A negative top/bottom overlaps the next row,
+       and the later row wins hit-testing along the bottom of a short row. */
+    top: 0; bottom: 0; left: 0; right: 0;
     z-index: 0;
   }
+  @property --pick-stack {
+    syntax: "<integer>";
+    inherits: true;
+    initial-value: 0;
+  }
+  /* Same z-index on every pick cell lets the row below win the shared edge.
+     Number rows from the top so a tap in the upper cell stays on that flight. */
+  tbody tr { --pick-stack: sibling-index(); }
+  tbody td.pick { z-index: calc(10000 - var(--pick-stack)); }
   input.pick-box {
     appearance: none; -webkit-appearance: none;
     width: 24px; height: 24px; min-width: 24px; min-height: 24px; margin: 0;
@@ -529,6 +540,9 @@
        containment its min-content width becomes the page width and a focused
        input pans the whole board sideways. */
     contain: inline-size;
+    /* Pick cells stack above the next row. Keep that stack inside the card
+       so it cannot cover the sticky header or a modal. */
+    isolation: isolate;
   }
   .table-wrap table, .table-wrap tbody, .table-wrap td, .table-wrap th {
     touch-action: auto;
